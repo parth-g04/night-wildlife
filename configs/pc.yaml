@@ -1,0 +1,19 @@
+seed: 42
+class_mode: animal
+paths:
+  raw: data/raw
+  processed: data/processed
+  results: results
+data:
+  cct_limit: 2000
+  ena_limit: 1000
+  imgsz: 320
+  val_fraction: 0.2
+day_night:
+  brightness_threshold: 70
+  saturation_threshold: 12
+train:
+  model: yolov8n.pt
+  epochs: 5
+  batch: 8
+  device: auto
