@@ -1,0 +1,13 @@
+
+.venv/
+venv/
+__pycache__/
+data/
+shared_data/
+.cache/
+results/
+runs/
+*.pt
+*.pth
+*.log
+.env
