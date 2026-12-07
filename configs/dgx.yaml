@@ -1,19 +1,45 @@
 seed: 42
-class_mode: animal
+
 paths:
-  raw: data/raw
-  processed: data/processed
-  results: results
-data:
-  cct_limit: null
-  ena_limit: null
-  imgsz: 640
-  val_fraction: 0.2
-day_night:
-  brightness_threshold: 70
-  saturation_threshold: 12
+  raw: ~/shared_data/raw/serengeti
+  processed: ~/shared_data/processed/night_wildlife
+  results: ~/night-wildlife/results
+
+store_size: 1024
+classes_file: configs/classes.yaml
+workers: 4
+
+subset:
+  classes_file: configs/classes.yaml
+  max_images_per_class: 3000
+  min_night_fraction: 0.4
+
+augment:
+  gamma: [1.8, 2.8]
+  noise: 7
+  ir_probability: 0.45
+
+experiments:
+  - A
+  - B
+  - C_cyclegan
+  - C_cut
+  - C_munit
+  - D
+
+generators:
+  - cyclegan
+  - cut
+  - munit
+
 train:
   model: yolov8m.pt
-  epochs: 100
-  batch: 64
+  imgsz: 640
+  epochs: 50
+  batch: 32
+  workers: 4
+  cache: false
   device: auto
+
+evaluation:
+  extra_eval_sets: {}

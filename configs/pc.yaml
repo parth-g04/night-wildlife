@@ -1,19 +1,28 @@
 seed: 42
-class_mode: animal
 paths:
-  raw: data/raw
-  processed: data/processed
+  raw: data/dummy_raw/serengeti
+  processed: data/dummy_processed
   results: results
-data:
-  cct_limit: 2000
-  ena_limit: 1000
-  imgsz: 320
-  val_fraction: 0.2
-day_night:
-  brightness_threshold: 70
-  saturation_threshold: 12
+store_size: 64
+classes_file: configs/classes.yaml
+workers: 1
+subset:
+  classes_file: configs/classes.yaml
+  max_images_per_class: 20
+  min_night_fraction: 0.4
+augment:
+  gamma: [1.8, 2.8]
+  noise: 2
+  ir_probability: 0.45
+experiments: [A]
+generators: []
 train:
   model: yolov8n.pt
-  epochs: 5
-  batch: 8
-  device: auto
+  imgsz: 64
+  epochs: 1
+  batch: 2
+  workers: 1
+  cache: false
+  device: cpu
+evaluation:
+  extra_eval_sets: {}

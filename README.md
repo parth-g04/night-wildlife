@@ -1,2 +1,34 @@
-# night-wildlife
-Synthetic Image Generation for Night-Time Wildlife Detection
+# Night Wildlife
+
+Synthetic image generation for nighttime wildlife detection using Snapshot Serengeti.
+
+Raw data and processed data are never downloaded or committed by this repository.
+The server pipeline assumes Linux, Python 3.12, a venv, one NVIDIA GPU, and
+PyTorch/Ultralytics already installed.
+
+## Server run order
+
+From the repository root, with a shared raw root containing the seven JSON files
+and `<raw root>/images/<file_name>.JPG`:
+
+1. `bash scripts/server_check.sh`
+2. `bash scripts/run_manifest.sh configs/dgx.yaml`
+3. `bash scripts/run_prepare.sh configs/dgx.yaml`
+4. Optional GAN export/training: implement/export with scripts described under
+   `src/generators/README.md`, then:
+   `python src/make_synthetic_dataset.py configs/dgx.yaml --generator <name> --translated-dir <translated-images>`
+5. `bash scripts/run_baselines.sh configs/dgx.yaml`
+6. `python src/evaluate.py configs/dgx.yaml --model A=<results/models/A/weights/best.pt> --model B=<results/models/B/weights/best.pt> --model D=<results/models/D/weights/best.pt>`
+
+For tmux/nohup launch examples, use the comments at the top of each script.
+Set `PIP_USER=0` when creating or updating the venv; do not install packages
+as part of these pipeline stages.
+
+## Configuration
+
+Edit `configs/classes.yaml` to change detector class/species mappings.
+Edit `configs/dgx.yaml` for subset limits, workers, storage size, and training
+parameters. `configs/pc.yaml` is only a small syntax-test configuration.
+
+All scripts require a config path. The default raw root is
+`~/shared_data/raw/serengeti`; `~` is expanded at runtime.

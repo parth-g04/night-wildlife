@@ -1,0 +1,29 @@
+elephant:
+  - elephant
+warthog:
+  - warthog
+antelope:
+  - impala
+  - gazellethomsons
+  - gazellegrants
+  - topi
+  - hartebeest
+  - eland
+big_cat:
+  - lionfemale
+  - lionmale
+  - lioncub
+  - cheetah
+  - leopard
+hyena:
+  - hyenaspotted
+
+# Optional classes (disabled until explicitly uncommented):
+# buffalo:
+#   - buffalo
+# giraffe:
+#   - giraffe
+# zebra:
+#   - zebra
+# wildebeest:
+#   - wildebeest
