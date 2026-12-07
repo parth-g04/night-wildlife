@@ -56,9 +56,10 @@ def species_join(season_doc: dict) -> tuple[dict[str, list[str]], dict[str, list
         if not species:
             continue
         if "image_id" in annotation:
-            species_by_id[normalize_id(annotation["image_id"])].add(species)
-        for image_id, image in image_by_id.items():
-            if normalize_id(annotation.get("image_id")) == image_id:
+            norm_id = normalize_id(annotation["image_id"])
+            species_by_id[norm_id].add(species)
+            image = image_by_id.get(norm_id)
+            if image is not None:
                 species_by_name[normalize_file_name(image["file_name"])].add(species)
     return (
         {key: sorted(values) for key, values in species_by_id.items()},
@@ -108,7 +109,7 @@ def build_manifest(cfg: dict) -> dict:
         str(category["id"]): str(category["name"]).lower()
         for category in bbox_doc["categories"]
     }
-    unexpected = set(category_names.values()) - {"animal", "person", "group"}
+    unexpected = set(category_names.values()) - {"animal", "person", "group", "vehicle"}
     if unexpected:
         raise ValueError(f"Unexpected box category names: {sorted(unexpected)}")
 
@@ -123,7 +124,7 @@ def build_manifest(cfg: dict) -> dict:
         if not image:
             continue
         category = category_names.get(str(annotation.get("category_id")))
-        if category not in ("animal", "person", "group"):
+        if category not in ("animal", "person", "group", "vehicle"):
             raise ValueError(
                 f"Unknown bbox category_id={annotation.get('category_id')} for image {image_id}"
             )
@@ -131,8 +132,24 @@ def build_manifest(cfg: dict) -> dict:
             bbox, case = convert_bbox_if_needed(
                 annotation["bbox"], int(image["width"]), int(image["height"]), log
             )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid bbox on image {image_id}: {exc}") from exc
+        except (KeyError, TypeError, ValueError):
+            # tolerant fallback: clip boxes that overshoot the image by <= 2 px, skip the rest
+            bbox, case = None, None
+            try:
+                bx, by, bw, bh = [float(v) for v in annotation["bbox"]]
+                W, H = float(image["width"]), float(image["height"])
+                tol = 2.0
+                if (bw > 0 and bh > 0 and bx >= -tol and by >= -tol
+                        and bx + bw <= W + tol and by + bh <= H + tol):
+                    x0, y0 = max(0.0, bx), max(0.0, by)
+                    x1, y1 = min(W, bx + bw), min(H, by + bh)
+                    if x1 > x0 and y1 > y0:
+                        bbox, case = [x0, y0, x1 - x0, y1 - y0], "absolute_clipped"
+            except (KeyError, TypeError, ValueError):
+                pass
+            if bbox is None:
+                bbox_case["skipped_invalid"] += 1
+                continue
         bbox_case[case] += 1
         annotations_by_image[image_id].append({
             "category": category,
@@ -159,7 +176,7 @@ def build_manifest(cfg: dict) -> dict:
     missing_images = 0
     image_root = raw / "images"
     for season in ("S1", "S2", "S3", "S4", "S5", "S6"):
-        season_path = raw / f"SnapshotSerengeti{season}.json"
+        season_path = raw / f"SnapshotSerengetiS{int(str(season).lstrip('S')):02d}.json"
         if not season_path.is_file():
             log.warning("Season metadata missing: %s", season_path)
             continue
@@ -172,15 +189,16 @@ def build_manifest(cfg: dict) -> dict:
         species_by_id, species_by_name = species_join(season_doc)
 
         season_images = []
+        images_by_file_name = {
+            normalize_file_name(item["file_name"]): item
+            for item in bbox_doc["images"]
+            if item.get("file_name")
+        }
         for image in season_doc["images"]:
             image_id = normalize_id(image["id"])
             boxed = images_by_id.get(image_id)
             if boxed is None:
-                boxed = next(
-                    (item for item in bbox_doc["images"]
-                     if normalize_file_name(item["file_name"]) == normalize_file_name(image["file_name"])),
-                    None,
-                )
+                boxed = images_by_file_name.get(normalize_file_name(image["file_name"]))
             if boxed is not None:
                 season_images.append((image_id, normalize_file_name(image["file_name"]), image, boxed))
 
@@ -188,7 +206,7 @@ def build_manifest(cfg: dict) -> dict:
             box_annotations = annotations_by_image.get(normalize_id(boxed["id"]), [])
             if not box_annotations:
                 continue
-            if any(box["category"] in ("person", "group") for box in box_annotations):
+            if any(box["category"] in ("person", "group", "vehicle") for box in box_annotations):
                 dropped["person_or_group_box"] += 1
                 continue
             labels = species_by_id.get(image_id)

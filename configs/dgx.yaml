@@ -3,9 +3,9 @@ seed: 42
 paths:
   raw: ~/shared_data/raw/serengeti
   processed: ~/shared_data/processed/night_wildlife
-  results: ~/night-wildlife/results
+  results: ~/parth/night-wildlife/results
 
-store_size: 1024
+store_size: 640
 classes_file: configs/classes.yaml
 workers: 4
 
