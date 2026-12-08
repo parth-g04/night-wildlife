@@ -1,7 +1,13 @@
 elephant:
   - elephant
-warthog:
-  - warthog
+
+big_cat:
+  - lionfemale
+  - lionmale
+  - lioncub
+  - cheetah
+  - leopard
+
 antelope:
   - impala
   - gazellethomsons
@@ -9,21 +15,21 @@ antelope:
   - topi
   - hartebeest
   - eland
-big_cat:
-  - lionfemale
-  - lionmale
-  - lioncub
-  - cheetah
-  - leopard
+  - reedbuck
+  - dikdik
+
 hyena:
   - hyenaspotted
+  - hyenastriped
 
-# Optional classes (disabled until explicitly uncommented):
-# buffalo:
-#   - buffalo
-# giraffe:
-#   - giraffe
-# zebra:
-#   - zebra
-# wildebeest:
-#   - wildebeest
+jackal:
+  - jackal
+
+# Optional commented-out classes:
+# warthog: [warthog]
+# hippopotamus: [hippopotamus]
+# serval: [serval]
+# buffalo: [buffalo]
+# giraffe: [giraffe]
+# zebra: [zebra]
+# wildebeest: [wildebeest]

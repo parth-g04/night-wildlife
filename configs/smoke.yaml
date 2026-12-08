@@ -1,0 +1,39 @@
+seed: 42
+paths:
+  raw: ~/shared_data/raw/serengeti
+  processed: ~/shared_data/processed/night_wildlife
+  results: ~/parth/night-wildlife/results_smoke
+store_size: 640
+classes_file: configs/classes.yaml
+workers: 4
+subset:
+  classes_file: configs/classes.yaml
+  max_images_per_class: 3000
+  min_night_fraction: 0.4
+augment:
+  gamma:
+  - 1.8
+  - 2.8
+  noise: 7
+  ir_probability: 0.45
+experiments:
+- A
+- B
+- C_cyclegan
+- C_cut
+- C_munit
+- D
+generators:
+- cyclegan
+- cut
+- munit
+train:
+  model: yolov8m.pt
+  imgsz: 640
+  epochs: 2
+  batch: 16
+  workers: 2
+  cache: false
+  device: 0
+evaluation:
+  extra_eval_sets: {}
