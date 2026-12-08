@@ -15,3 +15,44 @@ __pycache__/
 # Local experiments and diagnostics
 results_smoke/
 diag_out.txt
+
+# Local experiments and diagnostics
+results_smoke/
+diag_out.txt
+
+# Python environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Datasets
+data/
+shared_data/
+.cache/
+*.cache
+*.zip
+
+# Experiment outputs
+results/
+results_smoke/
+runs/
+checkpoints/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.log
+diag_out.txt
+
+# External repositories
+external/
+
+# Credentials
+.env
+.env.*
+kaggle.json
+
+# IDE files
+.vscode/
+.ipynb_checkpoints/
