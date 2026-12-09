@@ -1,17 +1,11 @@
-import csv
-import logging
 import tempfile
 import unittest
 from pathlib import Path
-
-from PIL import Image
-import yaml
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from build_manifest import period_from_hour, species_join
-from make_synthetic_dataset import make_synthetic_dataset
 from prepare_yolo import bbox_to_yolo
 from select_subset import load_class_map, split_locations
 
@@ -63,32 +57,6 @@ class PipelineDummyTests(unittest.TestCase):
             mapping = load_class_map(cfg)
             self.assertEqual(mapping["elephant"], "elephant")
             self.assertEqual(mapping["impala"], "antelope")
-
-    def test_make_synthetic_dataset_copies_label_by_stem(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            processed = root / "processed"
-            train_day = processed / "serengeti" / "pool" / "train_day"
-            translated = root / "translated"
-            (train_day / "labels").mkdir(parents=True)
-            translated.mkdir(parents=True)
-            (train_day / "labels" / "image001.txt").write_text(
-                "0 0.5 0.5 0.2 0.2\n", encoding="utf-8"
-            )
-            Image.new("RGB", (32, 32), "white").save(translated / "image001.jpg")
-            cfg = {
-                "_root": root,
-                "_paths": {"processed": processed, "results": root / "results"},
-            }
-            result = make_synthetic_dataset(cfg, "dummy", translated)
-            output = train_day.parent / "train_synth_dummy"
-            self.assertEqual(result["used"], 1)
-            self.assertTrue((output / "images" / "image001.jpg").is_file())
-            self.assertTrue((output / "labels" / "image001.txt").is_file())
-            for handler in logging.getLogger("make_synthetic_dataset").handlers:
-                handler.close()
-            logging.getLogger("make_synthetic_dataset").handlers.clear()
-
 
 if __name__ == "__main__":
     unittest.main()

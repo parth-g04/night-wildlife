@@ -1,95 +1,70 @@
-"""Export unpaired CycleGAN/CUT-style datasets from YOLO pools."""
+"""Export letterboxed GAN inputs and explicitly mapped translation label sidecars."""
 from __future__ import annotations
 
 import argparse
-import shutil
-from pathlib import Path
 
 from PIL import Image
 
-from common import get_logger, load_config, seed_everything
-
-
-def resize_center_square(source: Path, target: Path, size: int) -> bool:
-    if target.is_file():
-        return True
-    try:
-        with Image.open(source) as image:
-            image = image.convert("RGB")
-            image.thumbnail((size, size), Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", (size, size), (0, 0, 0))
-            canvas.paste(image, ((size - image.width) // 2, (size - image.height) // 2))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temp = target.with_suffix(target.suffix + ".tmp.jpg")
-            canvas.save(temp, format="JPEG", quality=92)
-            temp.replace(target)
-        return True
-    except (OSError, ValueError):
-        return False
+from common import load_config
+from gan_geometry import images_in, letterbox, read_boxes, unique_stems, write_boxes
+from gan_v2_data import CLASSES, build_directory, digest, fingerprint, log, reusable, write_json
 
 
 def export_gan_data(cfg: dict, name: str, size: int) -> dict:
-    log = get_logger("export_gan_data", cfg)
     if size not in (256, 512):
         raise ValueError("GAN export size must be 256 or 512")
+    if not name or not name.replace("_", "").replace("-", "").isalnum():
+        raise ValueError(f"Invalid GAN export name: {name}")
     pool = cfg["_paths"]["processed"] / "serengeti" / "pool"
     root = cfg["_paths"]["processed"] / "gan" / name
-    folders = {
-        "trainA": pool / "train_day",
-        "trainB": pool / "train_night",
-        "testA": pool / "test_day",
-        "testB": pool / "test_night",
-    }
-    exported = {}
-    for folder_name, source_pool in folders.items():
-        target_dir = root / folder_name
-        target_dir.mkdir(parents=True, exist_ok=True)
-        count = 0
-        source_images = source_pool / "images"
-        if source_images.is_dir():
-            for source in sorted(source_images.glob("*")):
-                if resize_center_square(source, target_dir / source.name, size):
-                    count += 1
-        exported[folder_name] = count
+    if root.resolve() != root.absolute():
+        raise ValueError(f"GAN export path contains a symlink: {root}")
+    folders = {"trainA": "train_day", "trainB": "train_night",
+               "testA": "val_day", "testB": "val_night"}
+    sources = {}
+    for folder, split in folders.items():
+        images = images_in(pool / split / "images")
+        labels = unique_stems((pool / split / "labels").glob("*.txt"))
+        if {source.stem.casefold() for source in images} != labels.keys() or not images:
+            raise ValueError(f"Missing or orphan image-label pairs in {pool / split}")
+        sources[folder] = [(source, labels[source.stem.casefold()]) for source in images]
+    counts = {key: len(entries) for key, entries in sources.items()}
+    result = {**counts, "to_translate": counts["trainA"], "root": str(root)}
+    signature = digest([2, size, fingerprint(p for entries in sources.values() for pair in entries for p in pair)])
+    if reusable(root, signature):
+        return result
 
-    translate = root / "to_translate"
-    (translate / "images").mkdir(parents=True, exist_ok=True)
-    (translate / "labels").mkdir(parents=True, exist_ok=True)
-    translate_count = 0
-    train_day = pool / "train_day"
-    if (train_day / "images").is_dir():
-        for source in sorted((train_day / "images").glob("*")):
-            if resize_center_square(source, translate / "images" / source.name, size):
-                label = train_day / "labels" / f"{source.stem}.txt"
-                if label.is_file():
-                    shutil.copy2(label, translate / "labels" / label.name)
-                translate_count += 1
-
-    log.info(
-        "GAN data exported name=%s size=%d counts=%s to_translate=%d",
-        name, size, exported, translate_count,
-    )
-    print(
-        f"GAN export {root}: trainA={exported['trainA']} trainB={exported['trainB']} "
-        f"testA={exported['testA']} testB={exported['testB']} to_translate={translate_count}"
-    )
-    print(
-        "Aspect handling: each image is thumbnail-resized to fit the square, "
-        "then center-padded with black pixels; labels remain valid."
-    )
-    return {**exported, "to_translate": translate_count, "root": str(root)}
+    manifest = []
+    with build_directory(root, signature) as stage:
+        for folder, entries in sources.items():
+            (stage / folder).mkdir()
+            for source, label in entries:
+                boxes = read_boxes(label, len(CLASSES))
+                with Image.open(source) as opened:
+                    image = opened.convert("RGB")
+                geometry = letterbox(image, size)
+                output = geometry.apply(image)
+                output.save(stage / folder / f"{source.stem}.png")
+                if folder != "trainA":
+                    continue
+                image_rel = f"to_translate/images/{source.stem}.png"
+                label_rel = f"to_translate/labels/{source.stem}.txt"
+                (stage / image_rel).parent.mkdir(parents=True, exist_ok=True)
+                output.save(stage / image_rel)
+                write_boxes(stage / label_rel, [geometry.box(box)[0] for box in boxes])
+                manifest.append(dict(generated_name=f"{source.stem}_fake.png", input_image=image_rel,
+                                     input_label=label_rel, output_size=geometry.output, split="train_day",
+                                     source_image=str(source.resolve()), source_label=str(label.resolve()),
+                                     geometry=geometry.as_dict()))
+        write_json(stage / "manifest.json", manifest)
+    log("gan_export_complete", **result)
+    return result
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Export GAN training data")
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
     parser.add_argument("--name", default="serengeti")
     parser.add_argument("--size", type=int, choices=(256, 512), default=256)
     args = parser.parse_args()
-    cfg = load_config(args.config)
-    seed_everything(cfg.get("seed", 42))
-    export_gan_data(cfg, args.name, args.size)
-
-
-if __name__ == "__main__":
-    main()
+    export_gan_data(load_config(args.config), args.name, args.size)

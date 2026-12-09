@@ -1,71 +1,116 @@
-"""Build train_synth_<generator> from translated images and original labels."""
+"""Build a synthetic YOLO pool from manifest-mapped, individually reviewed translations."""
 from __future__ import annotations
 
 import argparse
-import shutil
+from hashlib import file_digest
 from pathlib import Path
+import shutil
 
 from PIL import Image
 
-from common import get_logger, load_config
+from common import load_config
+from gan_geometry import Geometry, images_in, read_boxes
+from gan_v2_data import (CLASSES, build_directory, digest, fingerprint, log, read_csv, read_json,
+                         reusable, write_json)
 
 
-def make_synthetic_dataset(cfg: dict, generator_name: str, translated_dir: str | Path) -> dict:
-    log = get_logger("make_synthetic_dataset", cfg)
-    translated = Path(translated_dir)
-    if not translated.is_absolute():
-        translated = cfg["_root"] / translated
-    if not translated.is_dir():
-        raise FileNotFoundError(f"Translated image directory not found: {translated}")
-    train_day = cfg["_paths"]["processed"] / "serengeti" / "pool" / "train_day"
-    labels = train_day / "labels"
-    output = cfg["_paths"]["processed"] / "serengeti" / "pool" / f"train_synth_{generator_name}"
-    (output / "images").mkdir(parents=True, exist_ok=True)
-    (output / "labels").mkdir(parents=True, exist_ok=True)
-
-    used = 0
-    missing_labels = 0
-    unreadable = 0
-    for source in sorted(translated.iterdir()):
-        if not source.is_file():
-            continue
-        try:
-            with Image.open(source) as image:
-                image.verify()
-        except (OSError, ValueError):
-            unreadable += 1
-            continue
-        label = labels / f"{source.stem}.txt"
-        if not label.is_file():
-            missing_labels += 1
-            continue
-        target = output / "images" / source.name
-        if not target.is_file():
-            shutil.copy2(source, target)
-        target_label = output / "labels" / label.name
-        if not target_label.is_file():
-            shutil.copy2(label, target_label)
-        used += 1
-
-    log.info(
-        "Synthetic pool name=%s used=%d missing_labels=%d unreadable=%d output=%s",
-        generator_name, used, missing_labels, unreadable, output,
-    )
-    print(
-        f"Synthetic pool {output}: used={used}, missing_labels={missing_labels}, unreadable={unreadable}"
-    )
-    return {"used": used, "missing_labels": missing_labels, "unreadable": unreadable}
+def sha256(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Build synthetic detector training pool")
-    parser.add_argument("config")
-    parser.add_argument("--generator", required=True)
-    parser.add_argument("--translated-dir", required=True)
-    args = parser.parse_args()
-    cfg = load_config(args.config)
-    make_synthetic_dataset(cfg, args.generator, args.translated_dir)
+def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, review_path):
+    if not generator_name or not generator_name.replace("_", "").replace("-", "").isalnum():
+        raise ValueError(f"Invalid generator name: {generator_name}")
+    translated, manifest_path, review_path = [
+        (cfg["_root"] / Path(name).expanduser()).resolve()
+        for name in (translated_dir, manifest_path, review_path)
+    ]
+    pool = cfg["_paths"]["processed"] / "serengeti" / "pool"
+    train_day = (pool / "train_day" / "images").resolve()
+    output = pool / f"train_synth_{generator_name}"
+    if (output == translated or output in translated.parents or translated in output.parents
+            or output.resolve() != output.absolute()):
+        raise ValueError("Synthetic output must be outside the translated directory and may not be a symlink")
+    mapping = {}
+    source_images = set()
+    for row in read_json(manifest_path):
+        generated = row["generated_name"]
+        source_image = Path(row["source_image"]).resolve()
+        source_label = Path(row["source_label"]).resolve()
+        if (row["split"] != "train_day" or source_image.parent != train_day
+                or not source_image.is_file() or source_image in source_images
+                or source_label.parent != train_day.parent / "labels"
+                or source_label.stem.casefold() != source_image.stem.casefold()
+                or Path(generated).name != generated or generated.casefold() in mapping):
+            raise ValueError(f"Unsafe or ambiguous translation mapping: {row}")
+        source_images.add(source_image)
+        mapping[generated.casefold()] = row
+
+    review = {}
+    for row in read_csv(review_path, ("generated_name", "sha256", "decision", "reviewer")):
+        name = row["generated_name"]
+        if (name in review or name.casefold() not in mapping or row["decision"] not in {"accept", "reject"}
+                or not row["reviewer"].strip()):
+            raise ValueError(f"Invalid or duplicate preservation decision: {row}")
+        review[name] = row
+    files = images_in(translated)
+    if {image.name for image in files} != review.keys():
+        raise ValueError("Every generated image must have exactly one preservation decision")
+    if not files:
+        raise ValueError("Translated directory has no images")
+    used = []
+    for image in files:
+        row = mapping[image.name.casefold()]
+        if row["generated_name"] != image.name:
+            raise ValueError(f"Generated image filename differs from its manifest: {image}")
+        checksum = sha256(image)
+        if checksum != review[image.name]["sha256"]:
+            raise ValueError(f"Reviewed image has changed: {image}")
+        label = (manifest_path.parent / row["input_label"]).resolve()
+        if not label.is_relative_to(manifest_path.parent):
+            raise ValueError(f"Manifest label resolves outside its artifact: {label}")
+        boxes = read_boxes(label, len(CLASSES))
+        geometry = Geometry(**row["geometry"])
+        original = read_boxes(row["source_label"], len(CLASSES))
+        expected = [box for original_box in original if (box := geometry.box(original_box)[0]) is not None]
+        if (len(boxes) != len(expected) or any(
+                abs(value - reference) > 1e-9 for actual, projected in zip(boxes, expected)
+                for value, reference in zip(actual, projected))):
+            raise ValueError(f"Transformed labels disagree with their source geometry: {label}")
+        with Image.open(image) as decoded:
+            if decoded.size != tuple(row["output_size"]) or decoded.size != tuple(geometry.output):
+                raise ValueError(f"Generated geometry differs from manifest: {image}")
+            decoded.verify()
+        if review[image.name]["decision"] == "accept":
+            if not boxes:
+                raise ValueError(f"Accepted translation has no target boxes: {label}")
+            used.append((image, label, row, checksum))
+    if not used:
+        raise ValueError("No translations were approved")
+    signature = digest([2, fingerprint([manifest_path, review_path, *(label for _, label, _, _ in used)]),
+                        [(img.name, checksum) for img, _, _, checksum in used]])
+    if not reusable(output, signature):
+        with build_directory(output, signature) as stage:
+            (stage / "images").mkdir()
+            (stage / "labels").mkdir()
+            provenance = []
+            for image, label, row, checksum in used:
+                shutil.copy2(image, stage / "images" / image.name)
+                shutil.copy2(label, stage / "labels" / f"{image.stem}.txt")
+                provenance.append({**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]})
+            write_json(stage / "manifest.json", provenance)
+    log("synthetic_pool_complete", output=output, used=len(used), rejected=len(files)-len(used))
+    return {"used": len(used), "rejected": len(files)-len(used)}
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config")
+    parser.add_argument("--generator", required=True)
+    parser.add_argument("--translated-dir", required=True)
+    parser.add_argument("--manifest", required=True)
+    parser.add_argument("--review", required=True)
+    args = parser.parse_args()
+    make_synthetic_dataset(load_config(args.config), args.generator, args.translated_dir,
+                           args.manifest, args.review)

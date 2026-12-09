@@ -1,0 +1,13 @@
+# Install with --no-deps in the existing DGX venv to protect the CUDA stack.
+dominate==2.9.1
+lightning-utilities==0.15.2
+torchmetrics==1.9.0
+torch-fidelity==0.3.0
+scipy==1.16.3
+scikit-image==0.25.2
+networkx==3.4.2
+imageio==2.37.0
+tifffile==2025.6.11
+lazy-loader==0.4
+packaging==25.0
+tqdm==4.67.1

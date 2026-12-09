@@ -47,6 +47,7 @@ diag_out.txt
 
 # External repositories
 external/
+configs/gan_v2_*.local.*
 
 # Credentials
 .env

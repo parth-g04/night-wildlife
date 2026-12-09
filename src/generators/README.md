@@ -3,8 +3,8 @@
 Implement a teammate-owned generator by subclassing `base.Generator` and
 providing `train(cfg)` and `translate(input_dir, output_dir)`.
 
-`translate` must preserve every input image filename exactly and skip unreadable
-or missing inputs. Place implementation-specific code in a new module under
-`src/generators/` and expose a short CLI or registry entry for
-`make_synthetic_dataset.py`. The placeholder classes for CycleGAN, CUT, and
-MUNIT must remain separate from the detector pipeline until implemented.
+Export geometry and exact output filenames in the translation manifest. Keep
+translated files in a dedicated directory and surface unreadable or missing
+inputs. `make_synthetic_dataset.py` imports individually reviewed translations
+with manifest-mapped labels. The pinned upstream CycleGAN workflow and its
+manifest format are described in [Serengeti V2](../../docs/DATASET_V2.md).

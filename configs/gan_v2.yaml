@@ -1,0 +1,53 @@
+seed: 42
+classes_file: configs/classes.yaml
+paths:
+  pool: ~/shared_data/processed/night_wildlife/serengeti/pool
+  subset: ~/shared_data/processed/night_wildlife/serengeti_subset.csv
+  candidates: results/dataset_audit/v2_candidates
+  dataset: ~/shared_data/gan_datasets/serengeti_v2
+  results: results/gan_v2
+  upstream: external/cyclegan
+  v1_dataset: ~/shared_data/gan_datasets/serengeti_v1
+  v1_checkpoints: results/gan_checkpoints/serengeti_cyclegan_full
+  crop_rules: configs/gan_v2_crops.local.yaml
+  illumination_review: configs/gan_v2_illumination.local.csv
+  camera_layouts: configs/gan_v2_layouts.local.csv
+
+environment:
+  versions:
+    python: '3.12.3'
+    torch: '2.11.0+cu128'
+    ultralytics: '8.4.229'
+  min_ram_gib: 8
+  min_free_gib: 10
+
+expected_pool_counts:
+  train_day: 4881
+  train_night: 3748
+  train_simnight: 4881
+  val_day: 522
+  val_night: 448
+  test_day: 886
+  test_night: 594
+  test_dusk: 32
+expected_candidate_counts:
+  day: 3847
+  night_ir: 1268
+  night_color: 1615
+  review_day: 1034
+  review_night: 865
+
+cycle_gan:
+  commit: 2a7afba2895d52556dd5dfe07e8555ef657ced6f
+  size: 256
+  validation_limit: 0  # zero uses every validation daytime image
+  sheet_limit: 24
+  pilot_limit: 1000
+  pilot_epochs: [5, 5]
+  full_epochs: [25, 25]
+  save_every: 1
+  workers: 0
+  learning_rate: 0.0002
+
+audit_samples_per_group: 4
+min_retained_box_area: 0.8
