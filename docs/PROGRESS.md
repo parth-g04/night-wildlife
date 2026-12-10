@@ -81,3 +81,13 @@ background, and scene reviews. Local CPU fixtures exercise composition and YOLO
 and COCO export. Real background availability, SAM masks and the 100-candidate
 pilot require DGX execution and reviewer decisions. See the
 [scene generation runbook](SCENE_GENERATION.md).
+
+## Cross-dataset pilot and detector tooling
+
+DGX completed preflight, inspection and candidate selection for the original
+pilot at commit 90b6704. It found 250 animal candidates and zero background
+candidates. The prior teammate audit reported 2,250 candidate iWildCam nighttime
+empties from 138 training locations. The converter recalculates those counts.
+The cross-dataset pilot, real SAM inference, detector training and final test
+evaluation are pending DGX execution. See [scene generation](SCENE_GENERATION.md)
+and [detector experiments](DETECTOR_EXPERIMENTS.md).

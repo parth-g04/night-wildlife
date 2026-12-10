@@ -15,7 +15,8 @@ CHECKS = {
                    "Check sharpness, exposure, proposed IR/RGB style and safe ground. Enter adjusted normalized "
                    "left,top,right,bottom only when needed.",
     "scenes": "Confirm every visible animal identity, mask and box, count, realistic placement, "
-              "illumination, occlusion and any duplicate or quality flags. Reject annotation mismatches.",
+              "illumination, occlusion, habitat compatibility and any duplicate or quality flags. "
+              "Reject annotation mismatches or implausible habitats.",
     "diffusion": "Compare the original and refinement. Check for additional objects, animal or identity "
                  "changes, mask boundaries, illumination and plausible ground. Reject any mismatch.",
 }

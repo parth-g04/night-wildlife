@@ -1,5 +1,5 @@
 """Read-only dataset adapters and cross-source inspection."""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import csv
 import hashlib
 from pathlib import Path
@@ -24,13 +24,16 @@ def stem(path):
 
 def split_index(spec):
     columns = spec.get("split_columns", {"id": "image_id", "location": "location", "split": "split"})
-    by_id, by_location = {}, defaultdict(set)
+    by_id, by_location, by_sequence = {}, defaultdict(set), defaultdict(set)
     for row in csv_rows(spec["split_manifest"], columns.values()):
         image_id, location, split = (row[columns[key]] for key in ("id", "location", "split"))
         if not image_id or not location or split not in SPLITS or image_id.casefold() in by_id:
             raise ValueError(f"Invalid or duplicate split record: {image_id}, {location}, {split}")
         by_id[image_id.casefold()] = (location, split)
         by_location[location].add(split)
+        sequence = row.get(columns.get("sequence", "sequence_id"), "")
+        if sequence:
+            by_sequence[sequence].add(split)
     if not by_id:
         raise ValueError("Established split manifest is empty")
     expected = spec.get("expected_split_rows")
@@ -39,6 +42,9 @@ def split_index(spec):
     conflicts = [site for site, splits in by_location.items() if len(splits) != 1]
     if conflicts:
         raise ValueError(f"Locations cross train/validation/test: {conflicts[:10]}")
+    sequence_conflicts = [key for key, splits in by_sequence.items() if len(splits) > 1]
+    if sequence_conflicts:
+        raise ValueError(f"Sequences cross train/validation/test: {sequence_conflicts[:10]}")
     return by_id, {site: next(iter(splits)) for site, splits in by_location.items()}
 
 
@@ -57,7 +63,7 @@ def image_details(path):
 
 
 def checked_record(dataset, spec, *, image_id, image, label, location, split, style,
-                   empty, dims=None, confidence=None, species_hint=None):
+                   empty, dims=None, confidence=None, species_hint=None, metadata=None):
     image_sha = checksum(image)
     size, perceptual, pixels = image_details(image)
     if dims is not None and size != dims:
@@ -77,7 +83,7 @@ def checked_record(dataset, spec, *, image_id, image, label, location, split, st
         "illumination": style, "illumination_status": "candidate" if style in STYLES else "unclassified",
         "image_level_empty": empty, "megadetector_confidence": confidence,
         "species_hint": species_hint, "annotation_provenance": spec["provenance"],
-        "boxes": boxes,
+        "boxes": boxes, "metadata": metadata or {},
     }
 
 
@@ -155,10 +161,13 @@ def normalized_rows(spec, by_id, locations):
                    label=source_path(spec["root"], label) if label else None, location=location,
                    split=split, style=style, empty=empty == "true",
                    dims=(int(row["width"]), int(row["height"])), confidence=confidence,
-                   species_hint=row.get("species_hint"), provenance=provenance)
+                   species_hint=row.get("species_hint"), provenance=provenance,
+                   metadata={key: row[key] for key in ("condition", "source_image", "source_width",
+                             "source_height", "sequence_id", "illumination_type", "review_status",
+                             "metadata_source") if row.get(key)})
 
 
-def load_sources(name, spec, output=None):
+def load_sources(name, spec, output=None, progress=None):
     by_id, locations = split_index(spec)
     if spec["adapter"] not in {"serengeti", "iwildcam"}:
         raise ValueError(f"Unknown adapter: {spec['adapter']}")
@@ -171,6 +180,11 @@ def load_sources(name, spec, output=None):
     if not groups:
         raise ValueError(f"{name} needs an inspected normalized manifest")
     found, paths, entries = set(), set(), []
+    total = len(by_id) if spec["adapter"] == "serengeti" else 0
+    if spec.get("manifest"):
+        total += sum(1 for _ in csv_rows(spec["manifest"], NORMALIZED_FIELDS))
+    if progress:
+        progress(name, 0, total)
     for source in chain.from_iterable(groups):
         key = source["image_id"].casefold()
         image = source["image"].resolve()
@@ -184,6 +198,10 @@ def load_sources(name, spec, output=None):
         provenance = source.pop("provenance", spec["provenance"])
         row = checked_record(name, {**spec, "provenance": provenance}, **source)
         entries.append(row)
+        if progress and len(entries) % 500 == 0:
+            progress(name, len(entries), total)
+    if progress:
+        progress(name, len(entries), total)
     if spec["adapter"] == "iwildcam" and by_id.keys() - found:
         raise ValueError(f"Normalized iWildCam manifest omits established subset IDs: {sorted(by_id.keys() - found)[:10]}")
     return entries
@@ -208,31 +226,77 @@ def training(row):
 def overlap_audit(entries, distance):
     if not 0 <= distance <= 7:
         raise ValueError("Image duplicate distance must be 0 to 7")
-    exact, bands = defaultdict(list), defaultdict(list)
+    exact, domains = defaultdict(list), defaultdict(lambda: defaultdict(list))
     blocked, samples, counts = set(), [], Counter()
+
+    def record(kind, one, two, count):
+        counts[kind] += count
+        if len(samples) < 100:
+            a, b = one[0], two[0]
+            samples.append({"kind": kind, "left": a["id"], "right": b["id"],
+                            "datasets": [a["dataset"], b["dataset"]],
+                            "splits": [a["split"], b["split"]]})
+        if one[0]["split"] != two[0]["split"]:
+            for group in (one, two):
+                blocked.update(row["id"] for row in group if row["split"] == "train")
+
     for row in entries:
-        code = row["phash"]
-        keys = [(band, (code >> (band * 8)) & 255) for band in range(8)]
-        matches = {candidate["id"]: candidate for candidate in exact[row["pixel_sha256"]]}
-        for key in keys:
-            for candidate in bands[key]:
-                if ((candidate["dataset"] != row["dataset"] or candidate["split"] != row["split"])
-                        and (candidate["phash"] ^ code).bit_count() <= distance):
-                    matches[candidate["id"]] = candidate
-        for other in matches.values():
-            kind = "exact" if other["pixel_sha256"] == row["pixel_sha256"] else "near"
-            counts[kind] += 1
-            if len(samples) < 100:
-                samples.append({"kind": kind, "left": other["id"], "right": row["id"],
-                                "datasets": [other["dataset"], row["dataset"]],
-                                "splits": [other["split"], row["split"]]})
-            if {other["split"], row["split"]} & {"val", "test"}:
-                blocked.update(record["id"] for record in (other, row) if record["split"] == "train")
         exact[row["pixel_sha256"]].append(row)
-        for key in keys:
-            bands[key].append(row)
+        domains[(row["dataset"], row["split"])][row["phash"]].append(row)
+    for records in exact.values():
+        if len(records) < 2:
+            continue
+        count = len(records) * (len(records) - 1) // 2
+        record("exact", records[:1], records[1:], count)
+        if any(row["split"] != "train" for row in records):
+            blocked.update(row["id"] for row in records if row["split"] == "train")
+    # Index unique hashes by byte, and compare only across dataset/split boundaries.
+    # At distance <= 7, two qualifying hashes must share at least one of eight bytes.
+    bands = defaultdict(set)
+    for hashes in domains.values():
+        for code in hashes:
+            for shift in range(0, 64, 8):
+                bands[(shift, (code >> shift) & 255)].add(code)
+    prior = {}
+    for domain, hashes in domains.items():
+        for code, one in hashes.items():
+            candidates = set().union(*(bands[(shift, (code >> shift) & 255)] for shift in range(0, 64, 8)))
+            for other in sorted(candidates):
+                if (code ^ other).bit_count() > distance:
+                    continue
+                for two in prior.get(other, ()):
+                    count = len(one) * len(two)
+                    if code == other:
+                        pixels = Counter(row["pixel_sha256"] for row in two)
+                        count -= sum(pixels[row["pixel_sha256"]] for row in one)
+                    if count:
+                        record("near", one, two, count)
+        for code, group in hashes.items():
+            prior.setdefault(code, []).append(group)
     return {"pairs": dict(counts), "examples": samples, "blocked_training_ids": sorted(blocked),
             "datasets_checked": sorted({r["dataset"] for r in entries})}
+
+
+def diverse_backgrounds(rows, styles, limit):
+    # Round-robin styles and sites, then revisit sites with still-unselected images.
+    by_style = {style: defaultdict(deque) for style in styles}
+    for row in rows:
+        by_style[row["illumination"]][row["location"]].append(row)
+    selected, used_locations = [], set()
+    for prefer_new in (True, False):
+        while len(selected) < limit:
+            previous = len(selected)
+            for sites in by_style.values():
+                for site, candidates in sites.items():
+                    if candidates and (not prefer_new or site not in used_locations):
+                        selected.append(candidates.popleft())
+                        used_locations.add(site)
+                        break
+                if len(selected) == limit:
+                    break
+            if len(selected) == previous:
+                break
+    return selected
 
 
 def metadata_headers(spec):
@@ -275,6 +339,11 @@ def select_candidates(cfg, entries, blocked):
         else:
             continue
         seen_backgrounds.add(row["pixel_sha256"])
-    backgrounds = (empty + inpaint)[:cfg["selection"]["backgrounds"]]
+    limit = cfg["selection"]["backgrounds"]
+    backgrounds = diverse_backgrounds(empty, cfg["layout"]["styles"], limit)
+    backgrounds += diverse_backgrounds(inpaint, cfg["layout"]["styles"], limit - len(backgrounds))
     return {"animals": assets, "backgrounds": backgrounds, "class_counts": dict(counts),
+            "background_styles": dict(Counter(row["illumination"] for row in backgrounds)),
+            "background_locations": len({row["location"] for row in backgrounds}),
+            "excluded_ids": sorted(row["id"] for row in entries if row["id"] in blocked),
             "background_shortfall": max(0, cfg["selection"]["min_backgrounds_target"] - len(backgrounds))}

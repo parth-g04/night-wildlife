@@ -29,7 +29,7 @@ datasets:
 segmentation:
   backend: sam2
   device: cuda
-  model_config: configs/sam2.1/sam2.1_hiera_tiny.yaml
+  model_config: configs/sam2.1/sam2.1_hiera_t.yaml
   checkpoint: checkpoints/sam2.1_hiera_tiny.pt
   min_area: 100
   min_box_iou: 0.35

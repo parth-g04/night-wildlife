@@ -1,0 +1,76 @@
+output: results/detector_experiments/v1
+scene_config: configs/scene_generation_cross_dataset.yaml
+link_mode: symlink  # choose copy on hosts without symlink permissions
+datasets:
+  serengeti:
+    annotation: class_agnostic_wildlife_boxes_with_image_level_species
+    reviewed_illumination: null
+    reviewed_sources:
+      cyclegan_v1: {kind: translation, path: ~/shared_data/processed/night_wildlife/serengeti/pool/train_synth_cyclegan_v1}
+      cyclegan_v2: {kind: translation, path: ~/shared_data/processed/night_wildlife/serengeti/pool/train_synth_cyclegan_v2}
+      copy_paste: {kind: scenes, path: results/scene_generation/pilot_cross_v1/export}
+      copy_paste_within: {kind: scenes, path: results/scene_generation/pilot_v1/export}
+      diffusion: {kind: reviewed, path: results/detector_datasets/diffusion_v1}
+    stress: null
+  iwildcam:
+    annotation: megadetector_boxes_with_image_level_species_pseudo_labels
+    reviewed_illumination: null
+    reviewed_sources: {}
+    stress: null
+experiments:
+  A: {real: [day]}
+  B: {real: [day], synthetic: simnight}
+  D: {real: [day, night]}
+  C_V1: {real: [day], synthetic: cyclegan_v1, quota: matched}
+  C_V2: {real: [day], synthetic: cyclegan_v2, quota: matched}
+  E: {real: [day], synthetic: copy_paste, quota: matched}
+  E_REPLACE: {real: [day], synthetic: copy_paste, quota: matched, mode: replacement}
+  F: {real: [night], synthetic: copy_paste, quota: matched}
+  G: {real: [day, night], synthetic: copy_paste, quota: matched}
+  H: {real: [], synthetic: copy_paste, quota: matched}
+  I: {real: [day], synthetic: diffusion, quota: matched}
+sampling:
+  synthetic_quotas:
+    matched: {count: 80, negative_fraction: 0.10}
+  smoke_train: 16
+  smoke_val: 8
+  pilot_train: 400
+  pilot_synthetic: 400
+  pilot_val: 120
+  near_duplicate_distance: 3
+training:
+  device: cuda
+  workers: 2
+  smoke: {epochs: 2, batch: 2, image_size: 320}
+  pilot: {epochs: 8}
+  full: {epochs: 50}
+detectors:
+  yolov8m:
+    family: yolo
+    weights: checkpoints/detectors/yolov8m.pt
+    batch: 16
+    image_size: 640
+    learning_rate: 0.002
+    amp: false
+  rtdetr_l:
+    family: rtdetr
+    weights: checkpoints/detectors/rtdetr-l.pt
+    batch: 8
+    image_size: 640
+    learning_rate: 0.0001
+    optimizer: AdamW
+    amp: false
+  fasterrcnn_r50_fpn:
+    family: fasterrcnn
+    weights: checkpoints/detectors/fasterrcnn_resnet50_fpn_coco-258fb6c6.pth
+    batch: 4
+    image_size: 640
+    learning_rate: 0.005
+    amp: true
+evaluation:
+  score_floor: 0.001
+  validation_thresholds: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80]
+  match_iou: 0.50
+  nms_iou: 0.70
+  max_detections: 100
+  overlay_limit: 12

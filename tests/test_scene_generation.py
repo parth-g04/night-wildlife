@@ -107,6 +107,12 @@ def test_fixture_end_to_end(pilot):
     assert call(config, "export") == 3
     accept(output, "scenes")
     assert call(config, "export", "status") == 0
+    from src.detector_experiments.registry import approved_scenes, source_lookup
+    spec = load_config(config)["datasets"]["serengeti"]
+    sources = source_lookup(load_sources("serengeti", spec))
+    with pytest.raises(ValueError, match="fixture"):
+        approved_scenes("serengeti", spec, output / "export", sources)
+    assert len(approved_scenes("serengeti", spec, output / "export", sources, allow_fixture=True)) == 8
     coco = read_json(output / "export" / "instances_train.json")
     assert len(coco["images"]) == 8
     manifest = read_json(output / "export" / "provenance.json")

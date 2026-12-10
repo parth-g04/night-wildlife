@@ -2,70 +2,34 @@
 import argparse
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-import importlib.util
 import json
-import os
 from pathlib import Path
-import platform
-import shutil
-import subprocess
 import sys
 import tempfile
+from time import monotonic
+
+from ..hardware import check_gpu, machine
 
 from .composition import Rejected, geometry, index, random_layouts, render_scene, validate_scene
 from .datasets import load_sources, metadata_headers, overlap_audit, select_candidates
 from .exporters import export_scenes
-from .library import extract_assets, prepare_backgrounds, segment, segmentation_identity
+from .library import (SamPredictor, extract_assets, prepare_backgrounds, segment,
+                      segmentation_identity)
 from .review import ReviewPending, bundle, decisions
 from .storage import (checksum, digest, initialize_run, load_config, publish, read_json,
                       stage_input, stage_ready, write_json)
 
 STAGES = ("preflight", "inspect-datasets", "select-candidates", "segment", "review-masks",
           "assets", "backgrounds", "review-backgrounds", "layouts", "compose", "validate",
-          "review-scenes", "export", "diffusion", "status")
-
-
-def nvidia_query(*args):
-    try:
-        proc = subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, timeout=20)
-        return {"exit_code": proc.returncode, "stdout": proc.stdout.strip(), "stderr": proc.stderr.strip()}
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"unavailable": str(exc)}
-
-
-def machine(root):
-    max_ram = {}
-    for name in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        path = Path(name)
-        if path.is_file():
-            max_ram[name] = path.read_text().strip()
-    host_ram = None
-    if Path("/proc/meminfo").is_file():
-        with Path("/proc/meminfo").open() as stream:
-            host_ram = int(next(line for line in stream if line.startswith("MemTotal:")).split()[1]) * 1024
-    limits = [int(value) for value in max_ram.values() if value.isdigit()]
-    if host_ram:
-        limits.append(host_ram)
-    try:
-        import torch
-        torch_info = {"version": torch.__version__, "cuda_available": torch.cuda.is_available()}
-    except (ImportError, OSError) as exc:
-        torch_info = {"unavailable": str(exc)}
-    return {"platform": platform.platform(), "python": platform.python_version(),
-            "cpu_count": os.cpu_count(), "cgroup_memory": max_ram, "host_ram_bytes": host_ram,
-            "effective_ram_bytes": min(limits, default=None), "disk_free_bytes": shutil.disk_usage(root).free,
-            "torch": torch_info, "sam2_installed": importlib.util.find_spec("sam2") is not None,
-            "diffusers_installed": importlib.util.find_spec("diffusers") is not None,
-            "gpus": nvidia_query("--query-gpu=index,name,memory.total,memory.free", "--format=csv"),
-            "compute_jobs": nvidia_query("--query-compute-apps=gpu_uuid,pid,process_name,used_gpu_memory",
-                                         "--format=csv")}
+          "review-scenes", "export", "diffusion", "sam-smoke", "status")
 
 
 class Run:
     def __init__(self, cfg, args):
         self.cfg, self.args = cfg, args
         self.root = cfg["output"]
-        self.code_sha = digest({path.name: checksum(path) for path in Path(__file__).parent.glob("*.py")})
+        code = [*Path(__file__).parent.glob("*.py"), Path(__file__).parents[1] / "hardware.py"]
+        self.code_sha = digest({path.name: checksum(path) for path in code})
         self.inputs = {}
         self.outputs = []
         self.reused = False
@@ -160,8 +124,14 @@ class Run:
             print(json.dumps(report, indent=2))
             return
         entries = []
+        started = monotonic()
+
+        def progress(dataset, processed, total):
+            print(json.dumps({"stage": "inspect-datasets", "dataset": dataset, "processed": processed,
+                              "total": total, "elapsed_seconds": round(monotonic() - started, 1)}), flush=True)
+
         for name in active:
-            entries.extend(load_sources(name, self.cfg["datasets"][name], self.root))
+            entries.extend(load_sources(name, self.cfg["datasets"][name], self.root, progress))
         report = overlap_audit(entries, self.cfg["review"]["near_duplicate_distance"])
         report["counts"] = [{"dataset": key[0], "split": key[1], "style": key[2], "count": count}
                             for key, count in sorted(Counter((r["dataset"], r["split"], r["illumination"])
@@ -175,7 +145,9 @@ class Run:
             write_json(temp / "report.json", report)
 
         self.output("inspect-datasets", save)
-        print(json.dumps(report, indent=2))
+        print(json.dumps({**{k: v for k, v in report.items() if k not in {"examples", "blocked_training_ids"}},
+                          "blocked_training_count": len(report["blocked_training_ids"]),
+                          "report": str(self.path("inspect-datasets") / "report.json")}, indent=2))
 
     def select_candidates(self):
         self.require("inspect-datasets")
@@ -184,7 +156,40 @@ class Run:
         self.output("select-candidates", lambda temp: write_json(temp / "items.json", selected))
         print(json.dumps({"selected_class_counts": selected["class_counts"],
                           "candidate_backgrounds": len(selected["backgrounds"]),
+                          "background_styles": selected["background_styles"],
+                          "background_locations": selected["background_locations"],
                           "background_shortfall": selected["background_shortfall"]}))
+
+    def gpu_gate(self, device):
+        if str(device).startswith("cuda"):
+            resources = machine(self.root)
+            write_json(self.event_dir / "resources.json", resources)
+            check_gpu(device, resources, self.args.allow_busy_gpu)
+
+    def sam_smoke(self):
+        import math
+        from PIL import Image
+        from .library import save_mask
+        if self.args.sam_image is None or self.args.sam_box is None:
+            raise ValueError("SAM smoke requires --sam-image and --sam-box X1 Y1 X2 Y2")
+        settings = {**self.cfg["segmentation"], "backend": "sam2", "device": self.args.sam_device}
+        self.gpu_gate(settings["device"])
+        identity = segmentation_identity(settings)
+        with Image.open(self.args.sam_image) as opened:
+            image = opened.convert("RGB")
+        x1, y1, x2, y2 = self.args.sam_box
+        if not (0 <= x1 < x2 <= image.width and 0 <= y1 < y2 <= image.height):
+            raise ValueError("Pixel prompt is outside the smoke image")
+        predictor = SamPredictor(settings, Path(identity["checkpoint"]))
+        predictor.set_image(image)
+        mask, score = predictor.predict(self.args.sam_box)
+        if mask.shape != (image.height, image.width) or not mask.any() or not math.isfinite(score):
+            raise ValueError("SAM smoke returned invalid geometry or an empty mask")
+        save_mask(self.event_dir / "mask.png", mask)
+        report = {"confidence": score, "mask_area": int(mask.sum()), "model": identity,
+                  "source_sha256": checksum(self.args.sam_image)}
+        write_json(self.event_dir / "sam_smoke.json", report)
+        print(json.dumps(report))
 
     def segment(self):
         self.require("select-candidates")
@@ -194,6 +199,8 @@ class Run:
         self.inputs["segmentation"] = segmentation_identity(self.cfg["segmentation"])
 
         def save(temp):
+            if self.cfg["segmentation"]["backend"] == "sam2":
+                self.gpu_gate(self.cfg["segmentation"]["device"])
             items = segment(self.cfg, candidates, self.path("mask-work"), self.signature(),
                             self.inputs["segmentation"])
             write_json(temp / "items.json", items)
@@ -347,6 +354,7 @@ class Run:
                           "bound": [path / item["image"], path / item["overlay"], path / item["layout"],
                                     *(path / inst[key] for inst in item["instances"] for key in ("mask", "full_mask"))],
                           "description": f"{item['illumination']} | {[i['class'] for i in item['instances']]} | "
+                                         f"background dataset {item['background']['source']['dataset']} | "
                                          f"near duplicates: {item['near_duplicate_candidates']}"})
         self.output("review-scenes", lambda temp: bundle("scenes", cards, temp, self.cfg["review"]))
 
@@ -381,6 +389,7 @@ class Run:
             return
         if not self.args.run_diffusion:
             raise ValueError("Launch optional diffusion explicitly with --run-diffusion")
+        self.gpu_gate(self.cfg["diffusion"]["device"])
         self.require("export", "compose")
         self.work_input("compose", "scene-work")
         self.inputs["diffusion_limit"] = self.args.diffusion_limit
@@ -437,6 +446,10 @@ def main(argv=None):
     parser.add_argument("--dataset", action="append", help="Inspect an additional dataset")
     parser.add_argument("--metadata-only", action="store_true", help="Read CSV headers/counts without source images")
     parser.add_argument("--manual-layouts", type=Path, help="Read a JSON list of explicitly specified layouts")
+    parser.add_argument("--allow-busy-gpu", action="store_true", help="Approve a CUDA operation after reviewing busy or incomplete telemetry")
+    parser.add_argument("--sam-image", type=Path, help="Local source for the real SAM smoke test")
+    parser.add_argument("--sam-box", type=float, nargs=4, help="Pixel xyxy prompt for the SAM smoke test")
+    parser.add_argument("--sam-device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--allow-large", action="store_true", help="Explicitly permit a configured run over 100 scenes")
     diffusion = parser.add_mutually_exclusive_group()
     diffusion.add_argument("--run-diffusion", action="store_true", help="Explicitly launch optional local-model refinement")

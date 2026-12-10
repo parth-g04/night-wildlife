@@ -40,3 +40,9 @@ baselines and the GAN validation protocol.
 The [scene generation runbook](docs/SCENE_GENERATION.md) covers the 100-candidate
 Copy-Paste pilot, source restrictions, portable human review and YOLO/COCO export.
 Use the existing DGX virtual environment and run this pipeline independently of GAN training.
+
+## Multi-model detection experiments
+
+The [detector experiment runbook](docs/DETECTOR_EXPERIMENTS.md) covers native
+Serengeti and iWildCam registries, matched data sampling, model-specific
+training, the shared COCO evaluator, and exact DGX commands.

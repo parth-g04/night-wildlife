@@ -25,7 +25,7 @@ python -c 'from sam2.build_sam import build_sam2; from sam2.sam2_image_predictor
 python -m pip check
 ```
 
-Retain the SAM source commit and checkpoint SHA-256 with the pilot record. For a repeat run, check out the same SAM commit before installation and verify the checkpoint digest. Add missing Pillow or PyYAML individually if the initial import check identifies a gap. Use the official tiny model config `configs/sam2.1/sam2.1_hiera_tiny.yaml` and its matching checkpoint. [Official SAM 2 installation and checkpoints](https://github.com/facebookresearch/sam2), [official image predictor API](https://github.com/facebookresearch/sam2/blob/main/sam2/sam2_image_predictor.py).
+Retain the SAM source commit and checkpoint SHA-256 with the pilot record. For a repeat run, check out the same SAM commit before installation and verify the checkpoint digest. Add missing Pillow or PyYAML individually if the initial import check identifies a gap. Use the official tiny model config `configs/sam2.1/sam2.1_hiera_t.yaml` and its matching checkpoint. [Official SAM 2 installation and checkpoints](https://github.com/facebookresearch/sam2), [official image predictor API](https://github.com/facebookresearch/sam2/blob/main/sam2/sam2_image_predictor.py).
 
 ## Prepare and inspect sources
 
@@ -160,3 +160,66 @@ git diff --check
 ```
 
 The fixture backend produces deterministic rectangles and requires explicit fixture mode for downstream export. Use fixture results to check software behavior. DGX segmentation quality, background availability and pilot acceptance require actual data and human review.
+
+## Cross-dataset pilot with verified-source iWildCam empties
+
+The reported DGX first pass selected 250 Serengeti animals and zero empty backgrounds.
+Use a fresh version for the cross-dataset condition. Geometric plausibility and camera
+location do not establish natural species occurrence. Assess habitat compatibility during
+scene review and report cross-dataset backgrounds as a separate augmentation condition.
+
+With the existing DGX environment active and the official SAM checkpoint installed
+as described above, inspect the teammate CSV schemas and materialize the normalized
+inventory into this repository:
+
+```bash
+cd ~/parth/night-wildlife
+source .venv/bin/activate
+CFG=configs/scene_generation_cross_dataset.yaml
+bash scripts/run_scene_generation.sh --config "$CFG" --dataset iwildcam --metadata-only inspect-datasets
+python -m src.scene_generation.iwildcam
+OUT=results/scene_generation/pilot_cross_v1
+bash scripts/run_scene_generation.sh --config "$CFG" preflight inspect-datasets select-candidates
+```
+
+The converter checks the complete 10,500/2,250/2,250 split, available sequence IDs,
+established YOLO images and positive labels, supplemental empty evidence, and readable
+images. It writes `data/scene_generation/iwildcam_v1/{normalized.csv,established.csv,report.json}`.
+Compare the report's recalculated background totals with the prior terminal inspection
+of 2,250 records at 138 sites. Counts may differ once duplicates and conflicts are
+removed. The report names excluded records. If the converter reports ambiguous joins,
+inspect the actual columns and supply `--id-column`, `--sequence-column`,
+`--yolo-stem-column` or `--confidence-column` as applicable. The current locator
+supports `images/<split>/` and `<split>/images/` with corresponding YOLO label trees.
+Use explicit established split information and preserve all teammate files.
+
+For a real one-image SAM test, choose a local animal photograph and its pixel
+box. Replace the example path and box with the actual coordinates:
+
+```bash
+bash scripts/run_scene_generation.sh --config "$CFG" --sam-image /path/to/image.jpg \
+  --sam-box 25 40 220 180 sam-smoke
+# Optional authorized GPU inference
+bash scripts/run_scene_generation.sh --config "$CFG" --sam-image /path/to/image.jpg \
+  --sam-box 25 40 220 180 --sam-device cuda --allow-busy-gpu sam-smoke
+```
+
+Use utilization, occupied VRAM and the compute-process list together. Preflight
+reports effective cgroup RAM/CPU, current memory use and GPU occupancy. A busy
+or unobservable GPU requires an explicit `--allow-busy-gpu` decision. Launch
+one GPU operation at a time.
+
+```bash
+bash scripts/run_scene_generation.sh --config "$CFG" backgrounds review-backgrounds
+bash scripts/run_scene_generation.sh --config "$CFG" segment review-masks
+# After both offline approvals are uploaded
+bash scripts/run_scene_generation.sh --config "$CFG" assets layouts compose validate review-scenes
+# After scene approval is uploaded
+bash scripts/run_scene_generation.sh --config "$CFG" export status
+```
+
+Add `--allow-busy-gpu` to the segmentation command only after the operator
+authorizes use of an occupied GPU. The offline bundles and approval CSVs use
+the same paths described above, under `$OUT`. The versioned original pilot
+remains available for audit. Current implementation hashes require a fresh
+run version for stages created by earlier implementations.

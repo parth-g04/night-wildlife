@@ -33,3 +33,12 @@ training split. Use matched augmentation budgets when comparing with simulated
 night or image translation and evaluate on the same held-out real nighttime data.
 Record acceptance, source location and class coverage, and occlusion by scene.
 See the [scene generation runbook](SCENE_GENERATION.md) for inputs and commands.
+
+## Multi-model protocol
+
+Use matched real and synthetic budgets across YOLOv8m, Faster R-CNN and RT-DETR-L
+arms. Use validation-only operating thresholds and identical held-out inventory
+digests when comparing the new metrics. Record cross-dataset background use as a
+distinct augmentation condition. The tracked A/B/D test-night mAP50 values are
+0.4857025914, 0.5162562292, and 0.8951420720 under the historical protocol.
+See [detector experiments](DETECTOR_EXPERIMENTS.md).

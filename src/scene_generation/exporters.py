@@ -47,6 +47,9 @@ def export_scenes(cfg, scenes, approvals, scene_root, output):
     write_json(output / "provenance.json", {
         "fixture_only": cfg.get("fixture_mode", False), "scenes": manifest,
         "method": "controlled_mask_based_copy_paste", "split": "train",
+        "augmentation_condition": ("cross_dataset_backgrounds"
+                                   if cfg["animal_dataset"] != cfg["background_dataset"]
+                                   else "within_dataset_backgrounds"),
     })
     (output / "train_fragment.yaml").write_text(
         yaml.safe_dump({"train": str(cfg["output"] / "export" / "images" / "train"),
