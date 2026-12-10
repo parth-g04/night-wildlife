@@ -34,3 +34,9 @@ All scripts require a config path. The default raw root is
 
 See [research experiments](docs/RESEARCH_EXPERIMENTS.md) for the completed
 baselines and the GAN validation protocol.
+
+## Controlled nighttime scenes
+
+The [scene generation runbook](docs/SCENE_GENERATION.md) covers the 100-candidate
+Copy-Paste pilot, source restrictions, portable human review and YOLO/COCO export.
+Use the existing DGX virtual environment and run this pipeline independently of GAN training.

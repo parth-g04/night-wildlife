@@ -25,3 +25,11 @@ The controlled first run is the IR pilot. It uses up to 1,000 approved day frame
 Evaluate generated validation outputs against real val_night images. The V1 comparison uses the mixed nighttime pool as reference. For V2 use the corresponding manually verified IR or color reference subset and its approved crop rules. Keep sample counts, seed, preprocessing and style scope fixed when comparing checkpoint scores. Each metrics artifact records the sampled frame paths, versions, feature extractor and weights checksum. FID and KID use 2048-dimensional Inception v3 compatibility features from torch-fidelity with pinned TorchMetrics. KID reports the mean and standard deviation over 50 subsets of up to 100 images per domain. FID on a small set of validation images is sample-sensitive, and the result records when the sample count is at most the feature dimension. First use may download the official Inception weights into the PyTorch hub cache. [FID implementation and interpretation](https://lightning.ai/docs/torchmetrics/stable/image/frechet_inception_distance) · [KID implementation and interpretation](https://lightning.ai/docs/torchmetrics/stable/image/kernel_inception_distance)
 
 Optional grayscale SSIM is computed only on geometrically paired generator inputs and outputs. Lighting changes affect SSIM, so use the paired images and box overlays to assess animal preservation. Compare GAN variants on validation and document the chosen checkpoint and style before any detector test comparison. Reserve held-out test results for the final detector evaluation.
+
+## Controlled mask-based composition
+
+The next comparison arm adds reviewed Copy-Paste scenes to the real daytime
+training split. Use matched augmentation budgets when comparing with simulated
+night or image translation and evaluate on the same held-out real nighttime data.
+Record acceptance, source location and class coverage, and occlusion by scene.
+See the [scene generation runbook](SCENE_GENERATION.md) for inputs and commands.

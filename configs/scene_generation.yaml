@@ -1,0 +1,80 @@
+seed: 42
+output: results/scene_generation/pilot_v1
+animal_dataset: serengeti
+background_dataset: serengeti
+allow_cross_dataset_backgrounds: false
+datasets:
+  serengeti:
+    adapter: serengeti
+    root: ~/shared_data/processed/night_wildlife/serengeti/pool
+    split_manifest: ~/shared_data/processed/night_wildlife/serengeti_subset.csv
+    illumination_dir: results/dataset_audit/v2_candidates
+    # Optional normalized manifest of verified-source empty frame candidates.
+    manifest: null
+    provenance: class_agnostic_wildlife_boxes_with_image_level_species
+    classes: {0: antelope, 1: big_cat, 2: elephant, 3: hyena, 4: jackal}
+  iwildcam:
+    adapter: iwildcam
+    root: ~/wildlife_project/data/iwildcam2022/iwildcam-2022
+    split_manifest: ~/wildlife_15k/data/metadata/subset_15000.csv
+    expected_split_rows: 15000
+    # Set only after inspecting actual metadata and verifying split provenance.
+    manifest: null
+    split_columns: {id: image_id, location: location, split: split}
+    metadata_to_inspect:
+      - ~/wildlife_15k/data/metadata/master_metadata.csv
+      - ~/wildlife_15k/data/metadata/illumination_metadata.csv
+    provenance: megadetector_boxes_with_image_level_species
+    classes: {0: deer, 1: elephant, 2: ocelot, 3: puma, 4: jaguar, 5: zebra}
+segmentation:
+  backend: sam2
+  device: cuda
+  model_config: configs/sam2.1/sam2.1_hiera_tiny.yaml
+  checkpoint: checkpoints/sam2.1_hiera_tiny.pt
+  min_area: 100
+  min_box_iou: 0.35
+  min_mask_inside_box: 0.8
+  max_border_fraction: 0.03
+  max_mask_overlap: 0.65
+selection:
+  per_class: 50
+  backgrounds: 30
+  min_backgrounds_target: 20
+backgrounds:
+  ground: [0.16, 0.57, 0.84, 0.94]
+  max_bright_fraction: 0.35
+  min_sharpness: 12.0
+  allow_inpaint: false
+  inpaint_radius: 5
+  inpaint_padding: 12
+layout:
+  styles: [ir, rgb]
+  count: 100
+  negatives: 8
+  max_animals: 5
+  scale: [0.45, 1.15]
+  height_fraction: [0.06, 0.55]
+  min_visible: 0.55
+  max_pair_overlap: 0.45
+  min_visible_pixels: 64
+  attempts: 70
+  max_side: 1280
+  edge_feather: 1.0
+  # Relative linear size prior used as a soft sampling guide, with perspective approximated.
+  relative_size: {antelope: 1.0, big_cat: 1.0, elephant: 2.0, hyena: 0.85, jackal: 0.55}
+review:
+  thumbnail_size: 360
+  page_size: 12
+  near_duplicate_distance: 3
+diffusion:
+  model: stable-diffusion-v1-5/stable-diffusion-inpainting
+  revision: null
+  variant: fp16
+  use_safetensors: true
+  device: cuda
+  prompt: coherent nighttime camera trap illumination, natural ground and shadows
+  negative_prompt: additional animals, people, vehicles, text
+  steps: 25
+  strength: 0.55
+  guidance_scale: 6.0
+  band_pixels: 12

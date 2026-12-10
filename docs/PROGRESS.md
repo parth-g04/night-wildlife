@@ -73,3 +73,11 @@ Real nighttime training substantially improved detection.
 - GAN-enhanced YOLO experiments.
 - iWildCam 2022 cross-dataset evaluation.
 - Final comparative analysis.
+
+## Controlled scene generation pilot
+
+The repository includes a training-only Copy-Paste pipeline with separate mask,
+background, and scene reviews. Local CPU fixtures exercise composition and YOLO
+and COCO export. Real background availability, SAM masks and the 100-candidate
+pilot require DGX execution and reviewer decisions. See the
+[scene generation runbook](SCENE_GENERATION.md).
