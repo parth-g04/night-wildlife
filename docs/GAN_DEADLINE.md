@@ -52,6 +52,8 @@ python scripts/gan_sprint.py summary
 
 Optional `--image /path/to/photo.jpg` uses a specified fixture as the upload. The smoke test writes the generated PNG and checkpoint metadata under `$S/app_smoke/`. Person 3 can cache the backend within the final Streamlit application.
 
+To verify a fresh upload on DGX, set `PHOTO` to a local RGB photograph and run `python scripts/gan_sprint.py app-smoke --device cpu --image "$PHOTO" --fresh`. The result prints `"cached": false` and is saved beside earlier smokes with input, checkpoint, and output hashes.
+
 ```python
 import streamlit as st
 from src.gan_inference import NightTranslator

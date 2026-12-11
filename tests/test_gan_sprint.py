@@ -208,7 +208,7 @@ def test_ir_preparation_needs_human_approval_but_no_color(sprint):
     assert not (paths["dataset"] / "night_color").exists()
 
 
-def test_cpu_application_upload_batch_preprocess_and_metadata(tmp_path):
+def test_cpu_application_upload_batch_preprocess_and_metadata(tmp_path, monkeypatch, capsys):
     torch = pytest.importorskip("torch")
     pytest.importorskip("torchvision")
     from torchvision.transforms.functional import to_tensor
@@ -241,3 +241,30 @@ def test_cpu_application_upload_batch_preprocess_and_metadata(tmp_path):
     v2_model = NightTranslator(checkpoint, upstream=tmp_path, device="cpu", version="v2", size=128,
                                bottom_fraction=.1)
     assert v2_model.translate(image)[0].size == (128, 128)
+
+    import json
+    from scripts import gan_sprint
+
+    monkeypatch.setattr(gan_sprint, "upstream_dir", lambda _: tmp_path)
+    cfg = {"paths": {"v1_checkpoints": tmp_path}, "cycle_gan": {"commit": "fixture"}}
+    source = tmp_path / "upload.png"
+    image.save(source)
+    gan_sprint.app_smoke(cfg, tmp_path, "cpu", source)
+    first = json.loads(capsys.readouterr().out.splitlines()[-1])
+    gan_sprint.app_smoke(cfg, tmp_path, "cpu", source)
+    cached = json.loads(capsys.readouterr().out.splitlines()[-1])
+    gan_sprint.app_smoke(cfg, tmp_path, "cpu", source, fresh=True)
+    fresh = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert not first["cached"] and cached["cached"] and not fresh["cached"]
+    assert first["image"] == cached["image"] != fresh["image"]
+    assert first["output_sha256"] == fresh["output_sha256"]
+    assert read_json(Path(fresh["image"]).parent / "verification.json") == {
+        "input_sha256": v1.sha256(source), "checkpoint_sha256": v1.sha256(checkpoint),
+        "output_sha256": v1.sha256(Path(fresh["image"])),
+    }
+    second_source = tmp_path / "other-upload.png"
+    Image.new("RGB", (100, 68), (20, 95, 155)).save(second_source)
+    gan_sprint.app_smoke(cfg, tmp_path, "cpu", second_source, fresh=True)
+    second = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert not second["cached"] and second["input_sha256"] != fresh["input_sha256"]
+    assert second["output_sha256"] != fresh["output_sha256"]

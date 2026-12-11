@@ -1,11 +1,13 @@
 """Independent stages for the nighttime wildlife GAN deadline sprint."""
 import argparse
+from hashlib import file_digest
 import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import sys
+from uuid import uuid4
 
 import yaml
 
@@ -61,22 +63,34 @@ def preflight(cfg, root, device):
         torch=resources["torch"], rollout="review snapshot can start as soon as an item completes")
 
 
-def app_smoke(cfg, root, device, image=None):
+def app_smoke(cfg, root, device, image=None, *, fresh=False):
     source = resolve_repo_path(image) if image else v1_inventory(cfg)[0].image
     checkpoint = cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth"
     upstream = upstream_dir(cfg)
     selected_device = admission(device)
-    signature = digest([1, sha256(source), sha256(checkpoint), cfg["cycle_gan"]["commit"], selected_device])
-    output = root / "app_smoke" / signature[:12]
-    if not reusable(output, signature):
+    input_hash = sha256(source)
+    checkpoint_hash = sha256(checkpoint)
+    signature = digest([1, input_hash, checkpoint_hash, cfg["cycle_gan"]["commit"], selected_device])
+    name = f"{signature[:12]}-fresh-{uuid4().hex}" if fresh else signature[:12]
+    output = root / "app_smoke" / name
+    cached = reusable(output, signature)
+    if not cached:
         translator = NightTranslator(checkpoint, upstream=upstream, device=selected_device)
         with build_directory(output, signature) as stage, source.open("rb") as upload:
+            if translator.metadata["sha256"] != checkpoint_hash:
+                raise ValueError("Application checkpoint changed before inference")
+            if file_digest(upload, "sha256").hexdigest() != input_hash:
+                raise ValueError("Application input changed before inference")
+            upload.seek(0)
             image, metadata = translator.translate(upload)
             if image.size != (256, 256) or image.mode != "RGB":
                 raise ValueError(f"Unexpected application output: {image.mode} {image.size}")
             image.save(stage / "night.png")
             write_json(stage / "metadata.json", metadata)
-    log("application_smoke", image=output / "night.png", metadata=read_json(output / "metadata.json"))
+            write_json(stage / "verification.json", {"input_sha256": input_hash, "checkpoint_sha256": checkpoint_hash,
+                                                      "output_sha256": sha256(stage / "night.png")})
+    log("application_smoke", image=output / "night.png", cached=cached, input_sha256=input_hash,
+        output_sha256=sha256(output / "night.png"), metadata=read_json(output / "metadata.json"))
 
 
 def evaluate_pilot(cfg, epoch, count, compare_v1):
@@ -147,6 +161,7 @@ def main(argv=None):
     app = stages.add_parser("app-smoke")
     app.add_argument("--device", default="cpu")
     app.add_argument("--image", help="Use this file as a simulated application upload")
+    app.add_argument("--fresh", action="store_true", help="Run inference and retain the result alongside cached smokes")
     stages.add_parser("summary")
     args = parser.parse_args(argv)
     os.environ["PYTHONUNBUFFERED"] = "1"
@@ -194,7 +209,7 @@ def main(argv=None):
                 raise ValueError("Evaluation needs at least two samples and a positive checkpoint epoch")
             evaluate_pilot(pilot_cfg, args.epoch, args.count, args.compare_v1)
         elif args.stage == "app-smoke":
-            app_smoke(cfg, root, args.device, args.image)
+            app_smoke(cfg, root, args.device, args.image, fresh=args.fresh)
         else:
             summary(root, package, export_name, pilot_cfg)
     except KeyboardInterrupt:
