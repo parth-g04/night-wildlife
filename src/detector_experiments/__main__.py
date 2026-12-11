@@ -22,7 +22,8 @@ from ..scene_generation.storage import (assert_file, checksum, digest, publish, 
 from ..scene_generation.storage import load_config as scene_config
 from .adapters import dependencies, infer, load_prediction_model, train
 from .metrics import evaluator
-from .registry import approved_scenes, real_inventory, source_lookup, synthetic_inventory, validate_shift, validate_stress
+from .registry import (approved_scenes, real_inventory, source_lookup, synthetic_inventory,
+                       training_eligibility, validate_shift, validate_stress)
 from .sampling import distribution, sample_experiment
 
 STAGES = ("preflight", "inspect-datasets", "prepare", "smoke", "train", "evaluate", "compare", "report", "status")
@@ -94,8 +95,17 @@ class Runner:
         self.args = args
         config = resolve_repo_path(args.config)
         self.cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+        detector = self.cfg["detectors"].get(args.detector)
+        if not detector or detector["family"] not in {"yolo", "rtdetr", "fasterrcnn"}:
+            raise ValueError(f"Unknown detector or adapter: {args.detector}. Available: {', '.join(self.cfg['detectors'])}")
+        if args.experiment not in self.cfg["experiments"]:
+            raise ValueError(f"Unknown detector experiment: {args.experiment}")
+        self.initial = None if args.scratch else resolve_repo_path(detector["weights"])
+        if self.initial and {"train", "smoke"}.intersection(args.stages):
+            if not self.initial.is_file() or not self.initial.stat().st_size:
+                raise FileNotFoundError(f"Explicit nonempty local pretrained weights required: {self.initial}")
         self.scene = scene_config(self.cfg["scene_config"])
-        self.root = resolve_repo_path(self.cfg["output"])
+        self.root = resolve_repo_path(args.output or self.cfg["output"])
         for spec in self.scene["datasets"].values():
             for key in ("root", "manifest", "split_manifest"):
                 path = spec.get(key)
@@ -158,9 +168,14 @@ class Runner:
                 operation(temp)
 
     def verify(self, path):
+        marker = path / "_complete.json"
+        if marker.is_file():
+            recipe = read_json(marker)["recipe"]
+            if recipe["run_signature"] != self.signature:
+                raise ValueError(f"Changed detector configuration or implementation for {path}")
+            for name, expected in recipe["inputs"].get("split_manifests", {}).items():
+                assert_file(self.scene["datasets"][name]["split_manifest"], expected)
         value = stage_input(path)
-        if read_json(path / "_complete.json")["recipe"]["run_signature"] != self.signature:
-            raise ValueError(f"Changed detector configuration or implementation for {path}")
         self.inputs[str(path)] = value
         return value
 
@@ -220,28 +235,55 @@ class Runner:
 
     def prepare(self):
         dataset, arm = self.args.dataset, self.cfg["experiments"][self.args.experiment]
+        source = arm.get("synthetic")
+        lookup = self.lookup(source) if source else {}
         real = self.actual(dataset)
         spec = self.scene["datasets"][dataset]
-        source = arm.get("synthetic")
-        synthetic = synthetic_inventory(source, dataset, spec, self.dataset_settings, self.lookup(source), real,
+        synthetic = synthetic_inventory(source, dataset, spec, self.dataset_settings, lookup, real,
                                         self.cfg.get("fixture_mode", False)) if source else []
-        selected = sample_experiment(self.cfg, arm, real, synthetic, self.args.seed, self.profile)
         held = [row for row in real if row["split"] in {"val", "test"}]
-        # Include external held-out inventories when training uses their empty backgrounds.
-        relevant_datasets = {key.split("/")[0] for row in selected["train"] for key in row["source_keys"]}
+        relevant_datasets = {key.split("/")[0] for row in synthetic for key in row["source_keys"]}
         for name in sorted((relevant_datasets - {"pixels", dataset}) & self.scene["datasets"].keys()):
             held.extend(row for row in self.actual(name) if row["split"] in {"val", "test"})
-        validate_shift(selected["train"], held, self.cfg["sampling"]["near_duplicate_distance"])
+        candidates = [row for row in real if row["split"] == "train" and row["period"] in arm["real"]]
+        distance = self.cfg["sampling"]["near_duplicate_distance"]
+        clean_real, clean_synth, report = training_eligibility(candidates, synthetic, lookup, held,
+                                                               distance, self.classes)
+        def membership(rows):
+            return digest(sorted((row["id"], row["source_sha256"], row["label_sha256"]) for row in rows))
+
+        report["held_out_fingerprints"] = {name: {
+            split: membership([row for row in held if row["dataset"] == name and row["split"] == split])
+            for split in ("val", "test")} for name in sorted({dataset, *relevant_datasets} - {"pixels"})}
+        diagnostics = self.event_dir / "exclusions.json"
+        write_json(diagnostics, report)
+        self.outputs.append(str(diagnostics))
+        selected = sample_experiment(self.cfg, arm, [*clean_real, *(row for row in real if row["split"] != "train")],
+                                     clean_synth, self.args.seed, self.profile)
+        if self.args.experiment == "E" and not any(row["kind"] != "real" and row["boxes"]
+                                                   for row in selected["train"]):
+            raise ValueError("Experiment E requires positive eligible synthetic scenes")
+        validate_shift(selected["train"], held, distance)
+        report["sampled_synthetic"] = sum(row["kind"] != "real" for row in selected["train"])
+        report["configured_synthetic_quota"] = self.cfg["sampling"]["synthetic_quotas"].get(arm.get("quota"))
+        report["sampled_held_out_fingerprints"] = {split: membership(selected[split]) for split in ("val", "test")}
+        write_json(diagnostics, report)
         self.inputs["inventory"] = digest(selected)
-        self.inputs["holdout"] = digest(held)
+        self.inputs["holdout"] = membership(held)
+        self.inputs["split_manifests"] = {name: checksum(self.scene["datasets"][name]["split_manifest"])
+                                          for name in report["held_out_fingerprints"]}
+        self.inputs["eligibility"] = digest([report, membership([*clean_real, *clean_synth])])
         signature = digest([self.signature, self.args.dataset, self.args.experiment, self.args.seed,
                             self.profile, self.inputs])
 
         def save(temp):
             prepare_view(selected, temp, self.prepared, self.classes, self.cfg["link_mode"])
+            write_json(temp / "exclusions.json", report)
             write_json(temp / "composition.json", {
                 "arm": arm, "dataset": dataset, "profile": self.profile, "seed": self.args.seed,
                 "annotation": self.dataset_settings["annotation"],
+                "eligibility": {"excluded": len(report["excluded"]), "eligible_synthetic": len(clean_synth),
+                                "sampled_synthetic": report["sampled_synthetic"]},
                 "splits": {split: distribution(rows, self.classes) for split, rows in selected.items()},
                 "split_fingerprints": {split: digest([(row["id"], row["source_sha256"], row["label_sha256"])
                                                       for row in rows])
@@ -292,9 +334,7 @@ class Runner:
             raise ValueError("Scratch initialization is intended only for smoke tests")
         prepared_signature = self.verify(self.prepared)
         settings = self.settings()
-        initial = None if self.args.scratch else resolve_repo_path(settings["weights"])
-        if initial and not initial.is_file():
-            raise FileNotFoundError(f"Explicit local pretrained weights required: {initial}")
+        initial = self.initial
         self.inputs["initial_sha256"] = checksum(initial) if initial else None
         self.inputs["backend_versions"] = dependencies(settings["family"])
         if settings["family"] == "fasterrcnn":
@@ -433,6 +473,7 @@ class Runner:
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/detector_experiments.yaml")
+    parser.add_argument("--output", help="Use a separate versioned detector output directory")
     parser.add_argument("--dataset", default="serengeti")
     parser.add_argument("--experiment", default="A", help="One explicit experiment ID per invocation")
     parser.add_argument("--detector", default="yolov8m", help="One detector adapter per invocation")

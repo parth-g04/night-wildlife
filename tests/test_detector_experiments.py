@@ -9,7 +9,8 @@ import yaml
 from src.detector_experiments import __main__ as runner
 from src.detector_experiments.adapters import faster_model, faster_target
 from src.detector_experiments.metrics import ap_summary, detection, evaluator, operating_metrics, validation_threshold
-from src.detector_experiments.registry import approved_reviewed, source_lookup, validate_shift, validate_stress
+from src.detector_experiments.registry import (approved_reviewed, source_lookup, training_eligibility,
+                                               validate_shift, validate_stress)
 from src.detector_experiments.sampling import sample_experiment
 from src.scene_generation.storage import checksum, digest, read_json, write_csv, write_json
 from src.scene_generation.library import yolo_xyxy
@@ -23,6 +24,30 @@ def row(key, split="train", cls=0, *, kind="real", source=None):
             "size": [100, 80], "kind": kind, "source_keys": source or [f"serengeti/{key}"],
             "pixel_sha256": key, "phash": int(digest(key)[:16], 16),
             "period": "night", "illumination": "ir"}
+
+
+def test_train_only_exclusion_preserves_holdout_and_propagates_external_sources():
+    held_val = {**row("val", "val"), "location": "val", "phash": 0, "pixel_sha256": "same"}
+    held_test = {**row("test", "test"), "dataset": "iwildcam", "location": "test", "phash": 123}
+    held = [held_val, held_test]
+    exact = {**row("exact"), "location": "train", "pixel_sha256": "same"}
+    background = {**row("bg"), "dataset": "iwildcam", "location": "train", "phash": 122}
+    clean = {**row("clean"), "location": "train"}
+    derived = {**row("derived", kind="translation"), "source_ids": [exact["id"]]}
+    scene = {**row("scene", kind="scenes"), "source_ids": [background["id"]]}
+    other = {**row("other", kind="scenes"), "source_ids": [clean["id"]]}
+    lookup = source_lookup([exact, background, clean])
+    args = ([clean, exact], [scene, other, derived], lookup, held, 1, {0: "antelope"})
+    real, synthetic, report = training_eligibility(*args)
+    assert [r["id"] for r in real] == ["clean"]
+    assert [r["id"] for r in synthetic] == ["other"]
+    assert {r["id"]: r["matched_held_out_ids"] for r in report["excluded"]} == {
+        "exact": ["val"], "derived": ["val"], "scene": ["test"]}
+    assert report == training_eligibility(args[0][::-1], args[1][::-1], *args[2:])[2]
+    assert held == [held_val, held_test]
+    validate_shift(real + synthetic, held, 1)
+    with pytest.raises(ValueError, match="decoded-image overlap"):
+        validate_shift(real + [exact], held, 1)
 
 
 def test_shared_metrics_against_known_predictions():
@@ -164,6 +189,10 @@ def test_detector_fixture_cli_prepares_recovers_and_guards_outputs(pilot, monkey
     composition = read_json(prepared / "composition.json")
     assert [composition["splits"][split]["images"] for split in ("train", "val", "test")] == [6, 1, 1]
     assert runner.main([*args, "prepare"]) == 0
+    original = checksum(prepared / "_complete.json")
+    for detector in ("rtdetr_l", "fasterrcnn_r50_fpn"):
+        assert runner.main([*args, "--detector", detector, "prepare"]) == 0
+        assert checksum(prepared / "_complete.json") == original
     monkeypatch.setattr(runner, "dependencies", lambda family: {"fixture": "1"})
 
     def interrupted(*args):
@@ -200,6 +229,16 @@ def test_detector_fixture_cli_prepares_recovers_and_guards_outputs(pilot, monkey
         assert metrics["threshold_selected_on"] == "validation"
         assert metrics["subsets"]["all"]["ap"]["mAP50"] == pytest.approx(1.)
         assert len(list((output / "reports").glob("*/index.md"))) == 1
+    records = read_json(prepared / "items.json")
+    held_image = Path(records["val"][0]["image"])
+    held_image.write_bytes(Path(records["train"][0]["image"]).read_bytes())
+    assert runner.main([*args, "prepare"]) == 1
+    clean_root = output.parent / "clean_detectors"
+    assert runner.main([*args, "--output", str(clean_root), "prepare"]) == 0
+    clean = read_json(clean_root / "serengeti/A/seed_42/smoke/prepared/items.json")
+    for split in ("val", "test"):
+        assert [r["id"] for r in clean[split]] == [r["id"] for r in records[split]]
+    assert records["train"][0]["id"] not in {row["id"] for row in clean["train"]}
     labels = next((prepared / "labels" / "train").glob("*.txt"))
     labels.write_text("changed", encoding="utf-8")
     assert runner.main([*args, "smoke"]) == 1

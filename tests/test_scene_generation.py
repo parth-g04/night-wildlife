@@ -113,6 +113,18 @@ def test_fixture_end_to_end(pilot):
     with pytest.raises(ValueError, match="fixture"):
         approved_scenes("serengeti", spec, output / "export", sources)
     assert len(approved_scenes("serengeti", spec, output / "export", sources, allow_fixture=True)) == 8
+    from src.detector_experiments.__main__ import main as detector_main
+    detector = yaml.safe_load((ROOT / "configs/detector_experiments.yaml").read_text())
+    detector_output = output.parent / "detector"
+    detector.update(output=str(detector_output), scene_config=str(config), link_mode="copy", fixture_mode=True)
+    detector["experiments"]["E"]["real"] = ["night"]
+    detector["datasets"]["serengeti"]["reviewed_sources"]["copy_paste"]["path"] = str(output / "export")
+    detector_config = output.parent / "detector.yaml"
+    detector_config.write_text(yaml.safe_dump(detector), encoding="utf-8")
+    assert detector_main(["--config", str(detector_config), "--experiment", "E", "--profile", "full",
+                          "prepare"]) == 0
+    prepared = detector_output / "serengeti/E/seed_42/full/prepared"
+    assert read_json(prepared / "exclusions.json")["sampled_synthetic"] == 8
     coco = read_json(output / "export" / "instances_train.json")
     assert len(coco["images"]) == 8
     manifest = read_json(output / "export" / "provenance.json")

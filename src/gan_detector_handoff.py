@@ -64,8 +64,11 @@ def handoff(cfg, sprint_cfg, root, package, review, export_name, detector_config
     if isinstance(names, list):
         names = dict(enumerate(names))
     split_counts = composition["splits"]
-    if split_counts["train"]["kind"].get("translation") != counts["used"]:
-        raise ValueError("Prepared view does not contain every approved translation")
+    exclusions = read_json(prepared / "exclusions.json")
+    kept = sum(row["kind"] == "translation" for row in records["train"])
+    withheld = {row["id"] for row in exclusions["excluded"] if row["kind"] == "translation"}
+    if kept + len(withheld) != counts["used"] or kept != exclusions["after"]["synthetic"]["images"]:
+        raise ValueError("Approved translations must reconcile with detector eligibility and exclusions")
     report = handoff_dir / "validation"
     signature = digest([1, sha256(prepared / "_complete.json"), sha256(approved / "manifest.json"), counts])
     if not reusable(report, signature):
@@ -77,6 +80,8 @@ def handoff(cfg, sprint_cfg, root, package, review, export_name, detector_config
             write_json(stage / "report.json", dict(
                 dataset="C_V1", status="passed", yolo_config=str(prepared / "dataset.yaml"),
                 detector_config=str(config_path), coco_image_root=str(prepared), review_counts=counts,
+                eligible_translations=kept, excluded_translations=len(withheld),
+                exclusion_report=str(prepared / "exclusions.json"),
                 splits=split_counts, split_fingerprints=composition["split_fingerprints"],
                 checks=["existing split membership", "held-out source identities", "decoded-pixel overlap",
                         "near-duplicate holdout check", "translation geometry and approval checksums",

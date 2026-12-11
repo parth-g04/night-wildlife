@@ -162,6 +162,20 @@ def test_resume_snapshot_partial_export_and_detector_handoff(sprint, tmp_path, m
     box = next(item for item in coco["annotations"] if item["image_id"] == synthetic["id"])
     assert box["bbox"] == pytest.approx([76.8, 76.8, 102.4, 102.4])
     assert box["category_id"] == 2
+    # A held-out copy invalidates the existing view without modifying the approved pool.
+    held = assets[4][0]
+    held.write_bytes(Path(row["source_image"]).read_bytes())
+    more = rows[1]
+    decisions = [decision, {**decision, **{key: more[key] for key in ("generated_name", "sha256", "review_token")}}]
+    write_csv(review, decisions, list(decision))
+    filtered = handoff(detector_paths, cfg, root, package, review, "filtered", detector_path, 42)
+    filtered_report = read_json(filtered)
+    assert filtered_report["review_counts"]["used"] == 2
+    assert (filtered_report["eligible_translations"], filtered_report["excluded_translations"]) == (1, 1)
+    assert handoff(detector_paths, cfg, root, package, review, "filtered", detector_path, 42) == filtered
+    leakage = read_json(Path(filtered_report["exclusion_report"]))
+    assert any(r["kind"] == "translation" and "derivative_of_contaminated_source" in r["reasons"]
+               for r in leakage["excluded"])
     altered = [{**row, "source_image": str(assets[4][0]), "source_label": str(assets[4][1])}, *rows[1:]]
     write_json(package / "manifest.json", altered)
     with pytest.raises(ValueError, match="Unsafe"):

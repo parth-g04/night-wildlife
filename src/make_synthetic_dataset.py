@@ -115,6 +115,17 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
                 shutil.copy2(label, stage / "labels" / f"{image.stem}.txt")
                 provenance.append({**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]})
             write_json(stage / "manifest.json", provenance)
+    else:
+        expected = [{**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]}
+                    for image, _, row, checksum in used]
+        if read_json(output / "manifest.json") != expected:
+            raise ValueError(f"Existing approved pool provenance has changed: {output}")
+        if {image.name for image in images_in(output / "images")} != {image.name for image, *_ in used}:
+            raise ValueError(f"Existing approved pool image membership has changed: {output}")
+        for image, label, _, checksum in used:
+            if (sha256(output / "images" / image.name) != checksum
+                    or sha256(output / "labels" / f"{image.stem}.txt") != sha256(label)):
+                raise ValueError(f"Existing approved translation has changed: {image.name}")
     rejected = len(review) - len(used)
     log("synthetic_pool_complete", output=output, used=len(used), rejected=rejected,
         unreviewed=len(files)-len(review))

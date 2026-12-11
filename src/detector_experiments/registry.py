@@ -8,6 +8,7 @@ from ..scene_generation.datasets import checked_record, load_sources, overlap_au
 from ..scene_generation.review import decisions
 from ..scene_generation.storage import (assert_file, checksum, csv_rows, read_json, safe_id,
                                          stage_input)
+from .sampling import distribution
 
 
 def source_identity(record):
@@ -78,6 +79,7 @@ def synthetic_record(dataset, spec, image_id, image, label, kind, source_rows, s
     row = checked_record(dataset, spec, image_id=image_id, image=image, label=label,
                          location="synthetic", split="train", style=style, empty=False)
     row.update(extra, period="night", kind=kind,
+               source_ids=sorted({src["id"] for src in source_rows}),
                source_keys=sorted({key for src in source_rows for key in source_identity(src)}))
     return row
 
@@ -162,6 +164,11 @@ def approved_translations(dataset, spec, root, lookup):
         found.add(key)
         sources.add(source["id"])
         assert_file(images[key], item["sha256"])
+        for field, original in (("source_sha256", "source_sha256"), ("source_label_sha256", "label_sha256")):
+            if field in item and item[field] != source[original]:
+                raise ValueError(f"Reviewed translation source has changed: {key}")
+        if "label_sha256" in item:
+            assert_file(labels[key], item["label_sha256"])
         shape = Geometry(**item["geometry"])
         row = synthetic_record(dataset, spec, key, images[key], labels[key], "translation", [source],
                                "unknown", reviewer=item["reviewer"])
@@ -241,6 +248,80 @@ def synthetic_inventory(name, dataset, spec, settings, lookup, real, allow_fixtu
     if source["kind"] == "reviewed":
         return approved_reviewed(dataset, spec, path, lookup)
     raise ValueError(f"Unsupported synthetic registry kind: {source['kind']}")
+
+
+def training_eligibility(real, synthetic, sources, held, distance, classes):
+    """Apply train-only exclusions with complete held-out evidence before sampling."""
+    if not 0 <= distance <= 7:
+        raise ValueError("Image duplicate distance must be 0 to 7")
+    held_ids, held_keys, locations, bands = {}, defaultdict(list), defaultdict(list), defaultdict(set)
+    hashes = defaultdict(list)
+    for row in held:
+        held_ids[row["id"]] = row
+        for key in source_identity(row):
+            held_keys[key].append(row["id"])
+        locations[row["dataset"], row["location"]].append(row["id"])
+        code = row["phash"]
+        hashes[code].append(row["id"])
+        for shift in range(0, 64, 8):
+            bands[shift, (code >> shift) & 255].add(code)
+
+    def matches(row):
+        reasons = defaultdict(set)
+        if row["id"] in held_ids:
+            reasons["held_out_record_id"].add(row["id"])
+        identity, pixels = source_identity(row)
+        reasons["held_out_source_identity"].update(held_keys[identity])
+        reasons["exact_decoded_image"].update(held_keys[pixels])
+        if row["kind"] == "real":
+            reasons["held_out_location"].update(locations[row["dataset"], row["location"]])
+        code = row["phash"]
+        nearby = set().union(*(bands.get((shift, (code >> shift) & 255), ()) for shift in range(0, 64, 8)))
+        for other in nearby:
+            if (code ^ other).bit_count() <= distance:
+                reasons["near_duplicate"].update(key for key in hashes[other]
+                                                  if held_ids[key]["pixel_sha256"] != row["pixel_sha256"])
+        for key in row["source_keys"]:
+            reasons["held_out_provenance"].update(held_keys[key])
+        return {reason: sorted(ids) for reason, ids in sorted(reasons.items()) if ids}
+
+    def evidence(row):
+        return {key: row.get(key) for key in ("id", "dataset", "image_id", "image", "label", "location", "split",
+                                              "source_sha256", "label_sha256", "pixel_sha256", "phash", "kind")}
+
+    by_id = {row["id"]: row for row in sources.values()}
+    referenced = {key for row in synthetic for key in row["source_ids"]}
+    source_matches = {key: found for key in sorted(referenced)
+                      if (found := matches(by_id[key]))}
+    excluded, eligible_real, eligible_synthetic = [], [], []
+    used = {}
+    for rows, eligible in ((real, eligible_real), (synthetic, eligible_synthetic)):
+        for row in sorted(rows, key=lambda item: item["id"]):
+            direct = matches(row)
+            derivatives = [{"source": evidence(by_id[key]), "matches": source_matches[key]}
+                           for key in row.get("source_ids", ()) if key in source_matches]
+            held_matches = set().union(*direct.values(),
+                                       *(ids for prior in derivatives for ids in prior["matches"].values()))
+            reasons = list(direct)
+            if derivatives:
+                reasons.append("derivative_of_contaminated_source")
+            previous = used.get(row["pixel_sha256"])
+            if previous:
+                reasons.append("duplicate_training_pixels")
+            if reasons:
+                excluded.append({**evidence(row), "reasons": reasons, "matches": direct,
+                                 "matched_held_out_ids": sorted(held_matches), "contaminated_sources": derivatives,
+                                 "retained_training_duplicate": evidence(previous) if previous else None})
+            else:
+                used[row["pixel_sha256"]] = row
+                eligible.append(row)
+    matched_ids = {key for row in excluded for key in row["matched_held_out_ids"]}
+    return eligible_real, eligible_synthetic, {
+        "before": {"real": distribution(real, classes), "synthetic": distribution(synthetic, classes)},
+        "after": {"real": distribution(eligible_real, classes),
+                  "synthetic": distribution(eligible_synthetic, classes)},
+        "excluded": excluded, "matched_held_out": [evidence(held_ids[key]) for key in sorted(matched_ids)],
+    }
 
 
 def validate_shift(train, held, distance):

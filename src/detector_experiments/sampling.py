@@ -55,6 +55,8 @@ def synthetic_sample(rows, quota, size, profile, rng, pilot_cap):
         count = min(count, max(1, size // 2) if size else 8, len(rows))
     elif profile == "pilot" and not quota:
         count = min(count, pilot_cap)
+    if not quota.get("strict_negatives", False):
+        count = min(count, len(rows))
     if count < 1:
         raise ValueError("No approved synthetic images available")
     if "negative_fraction" not in quota or profile == "smoke":
