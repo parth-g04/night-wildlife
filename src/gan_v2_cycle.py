@@ -71,11 +71,12 @@ def upstream_run(cfg, script, args, logfile, seed, *, lock_fd=None):
         raise RuntimeError(f"{script} failed ({result.returncode}) at {logfile}\n{''.join(tail)}")
 
 
-def diverse_sample(rows, limit, seed):
+def diverse_sample(rows, limit, seed, *, rank_all=False):
     """Round-robin rare classes and locations with deterministic seeded tie-breaking."""
     rows = sorted(rows, key=lambda row: row["image"])
-    if limit >= len(rows):
+    if not rank_all and limit >= len(rows):
         return rows
+    limit = min(limit, len(rows))
     if limit < 1:
         raise ValueError("Pilot limit must be positive")
     rng = random.Random(seed)
@@ -121,7 +122,7 @@ def train(cfg, style="ir", mode="pilot"):
     dataset = paths["dataset"]
     if not (dataset / "_complete.json").is_file():
         raise FileNotFoundError(f"Run prepare with approved rules first: {dataset}")
-    manifest = verify_prepared(dataset)
+    manifest = verify_prepared(dataset, required=("day", f"night_{style}") if mode == "pilot" else None)
     pool = pool_index(cfg)
     for row in manifest:
         source = pool.get((row["split"], row["filename"]))
@@ -142,6 +143,8 @@ def train(cfg, style="ir", mode="pilot"):
         rows = [row for row in manifest if row["domain"] == domain]
         limit = int(options.get("pilot_limit", 1000)) if mode == "pilot" else len(rows)
         by_side[side] = diverse_sample(rows, limit, seed)
+    log("training_selection", style=style, epochs=total, day=len(by_side["A"]),
+        night=len(by_side["B"]), steps_per_epoch=max(map(len, by_side.values())))
     name = f"v2_{style}_{mode}"
     run = paths["results"] / "runs" / name
     data = run / "data"
@@ -196,11 +199,24 @@ def train(cfg, style="ir", mode="pilot"):
 
 def ranked_validation(cfg, pool):
     rows = [entry for entry in pool.values() if entry.pool == "val_day"]
+    rows = list(eligible_layouts(cfg, pool, rows))
     random.Random(cfg["seed"]).shuffle(rows)
     limit = int(cfg["cycle_gan"].get("validation_limit", 0))
     if limit < 0 or not rows:
         raise ValueError("Validation needs val_day images and a nonnegative limit")
     return rows[:limit] if limit else rows
+
+
+def eligible_layouts(cfg, pool, rows):
+    if not cfg["cycle_gan"].get("reviewed_validation_layouts_only"):
+        yield from rows
+        return
+    assigned = layouts(cfg, pool)
+    rules = crop_rules(cfg["paths"]["crop_rules"])
+    for entry in rows:
+        with Image.open(entry.image) as image:
+            if layout_for(entry, image.size, assigned) in rules:
+                yield entry
 
 
 def source_rows(cfg, entries, size, assigned):
@@ -358,7 +374,7 @@ def v2_inference(cfg, style, mode, epoch, training=False):
     if plan["commit"] != cfg["cycle_gan"]["commit"]:
         raise ValueError(f"Configured CycleGAN commit differs from the training plan: {run}")
     if training:
-        manifest = verify_prepared(paths["dataset"])
+        manifest = verify_prepared(paths["dataset"], required=("day", f"night_{style}"))
         entries = []
         for row in manifest:
             if row["domain"] == "day":

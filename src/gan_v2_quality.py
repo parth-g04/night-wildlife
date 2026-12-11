@@ -10,7 +10,7 @@ from PIL import Image
 
 from gan_geometry import Geometry, images_in
 from gan_v2_audit import sheet
-from gan_v2_cycle import review_rows, source_rows
+from gan_v2_cycle import eligible_layouts, review_rows, source_rows
 from gan_v2_data import (build_directory, digest, fingerprint, layouts, log, pool_index,
                          read_json, require_cuda, reusable, reviewed_illumination, write_csv, write_json)
 from make_synthetic_dataset import sha256
@@ -42,6 +42,7 @@ def select_evaluation(cfg, style, root, count, pool):
     if style != "mixed":
         review = reviewed_illumination(cfg, pool)
         nights = [entry for entry in nights if review.get(entry.key) == f"night_{style}"]
+        nights = list(eligible_layouts(cfg, pool, nights))
     nights.sort(key=lambda entry: entry.image.name)
     # The same reference sample and generated source ordering are used across
     # epochs for a fixed style, seed, and count.
@@ -128,12 +129,12 @@ def paired_structure(root, rows):
         yield dict(generated_name=row["generated_name"], grayscale_ssim=score)
 
 
-def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False):
+def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False, *, v1_ir_reference=False):
     base = cfg["paths"]["results"]
     if version_name == "v1":
-        if style != "mixed":
+        if style != "mixed" and not (style == "ir" and v1_ir_reference):
             raise ValueError("Use --style mixed for the unlabeled mixed-domain V1 model")
-        tag = "v1_mixed"
+        tag = "v1_against_ir" if v1_ir_reference else "v1_mixed"
         root = base / "compare_v1" / str(epoch)
     else:
         if style == "mixed":
@@ -150,7 +151,7 @@ def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False):
     signature = digest([2, rows, refs, cfg["seed"], cfg["cycle_gan"].get("sheet_limit", 24),
                         METRIC_VERSIONS, fingerprint(assets)])
     if reusable(output, signature):
-        return
+        return output / "metrics.json"
     with build_directory(output, signature) as stage:
         metrics = calculate(cfg, generated, references, min(len(rows), 100))
         if paired:
@@ -165,3 +166,4 @@ def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False):
         sheet(stage / "preservation.png",
               review_rows(root, islice(rows, int(cfg["cycle_gan"].get("sheet_limit", 24)))), 3)
     log("evaluation_complete", output=output, count=len(rows))
+    return output / "metrics.json"

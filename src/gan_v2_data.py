@@ -126,7 +126,7 @@ class PoolImage:
         return self.pool, self.image.name
 
 
-def pool_index(cfg):
+def pool_index(cfg, *, allow_missing_train_day_labels=False):
     paths = cfg["paths"]
     subset = {}
     locations = defaultdict(set)
@@ -162,7 +162,8 @@ def pool_index(cfg):
         if image_index.keys() != labels.keys():
             missing = sorted(image_index.keys() - labels.keys())
             orphan = sorted(labels.keys() - image_index.keys())
-            raise ValueError(f"{name}: missing labels {missing[:10]}, orphan labels {orphan[:10]}")
+            if orphan or name != "train_day" or not allow_missing_train_day_labels:
+                raise ValueError(f"{name}: missing labels {missing[:10]}, orphan labels {orphan[:10]}")
         if name in expected and len(images) != expected[name]:
             raise ValueError(f"{name}: expected {expected[name]} images, found {len(images)}")
         for stem, path in image_index.items():
@@ -174,10 +175,11 @@ def pool_index(cfg):
                 raise ValueError(f"Missing, misassigned, or duplicate pool source: {path}")
             else:
                 stems.add(stem)
-            for asset in (path, labels[stem]):
+            label = labels.get(stem, labels_dir / f"{path.stem}.txt")
+            for asset in (path, label):
                 if not asset.resolve().is_relative_to(directory.resolve()):
                     raise ValueError(f"Pool asset resolves outside its split: {asset}")
-            ran[(name, path.name)] = PoolImage(name, path, labels[stem], location)
+            ran[(name, path.name)] = PoolImage(name, path, label, location)
     return ran
 
 

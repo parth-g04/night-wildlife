@@ -29,10 +29,12 @@ def crop_rules(path):
     return rules
 
 
-def prepare(cfg):
+def prepare(cfg, style=None):
     paths = cfg["paths"]
     rules_path = paths.get("crop_rules")
     if rules_path is None or not rules_path.is_file():
+        if style:
+            raise FileNotFoundError(f"Approved camera crop rules required: {rules_path}")
         audit(cfg)
         log("prepare_audit_only", missing_crop_rules=rules_path)
         return
@@ -41,10 +43,11 @@ def prepare(cfg):
     candidates = candidate_index(cfg, pool)
     review = reviewed_illumination(cfg, pool)
     assigned = layouts(cfg, pool)
+    domains = ("day", f"night_{style}") if style else TRAIN_DOMAINS
     selected = sorted((key, domain) for key, domain in review.items()
-                      if key[0].startswith("train_") and domain in TRAIN_DOMAINS)
-    if {domain for _, domain in selected} != set(TRAIN_DOMAINS):
-        raise ValueError("Illumination review must approve training images in all three domains")
+                      if key[0].startswith("train_") and domain in domains)
+    if {domain for _, domain in selected} != set(domains):
+        raise ValueError(f"Illumination and annotation review must approve images in {', '.join(domains)}")
     minimum = float(cfg.get("min_retained_box_area", .8))
     if not 0 < minimum <= 1:
         raise ValueError("min_retained_box_area must be in (0, 1]")
@@ -53,9 +56,9 @@ def prepare(cfg):
               if k in paths and paths[k].is_file()]
     inputs.extend(paths["candidates"].glob("*.csv"))
     inputs.extend(asset for key, _ in selected for asset in (pool[key].image, pool[key].label))
-    signature = digest([2, fingerprint(inputs), minimum, CLASSES])
+    signature = digest([2, fingerprint(inputs), minimum, CLASSES] + ([domains] if style else []))
     if reusable(output, signature):
-        verify_prepared(output)
+        verify_prepared(output, required=domains)
         return
     manifest = []
     rejected = []
@@ -109,21 +112,23 @@ def prepare(cfg):
         write_csv(stage / "statistics.csv",
                   (dict(domain=d, measure=m, category=c, count=n) for (d, m, c), n in sorted(stats.items())),
                   ["domain", "measure", "category", "count"])
-        missing_domains = set(TRAIN_DOMAINS) - {row["domain"] for row in manifest}
+        missing_domains = set(domains) - {row["domain"] for row in manifest}
         if missing_domains:
             report = paths["results"] / "prepare_rejections" / f"{signature[:12]}.csv"
             write_csv(report, rejected, columns)
             raise ValueError(f"All samples rejected in {sorted(missing_domains)}. See {report}")
-        verify_prepared(stage, manifest)
+        verify_prepared(stage, manifest, required=domains)
     log("prepare_complete", output=output, images=len(manifest), rejected=len(rejected))
 
 
-def verify_prepared(root, manifest=None):
+def verify_prepared(root, manifest=None, required=None):
     if manifest is None:
         manifest = read_json(root / "manifest.json")
     seen = set()
     for domain in TRAIN_DOMAINS:
         directory = root / domain
+        if not directory.exists() and domain not in (required or TRAIN_DOMAINS):
+            continue
         images = set(images_in(directory / "images"))
         labels = set((directory / "labels").glob("*.txt"))
         if not images:

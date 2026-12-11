@@ -19,7 +19,8 @@ def sha256(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, review_path):
+def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, review_path, *,
+                           partial=False):
     if not generator_name or not generator_name.replace("_", "").replace("-", "").isalnum():
         raise ValueError(f"Invalid generator name: {generator_name}")
     translated, manifest_path, review_path = [
@@ -50,26 +51,40 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
     review = {}
     for row in read_csv(review_path, ("generated_name", "sha256", "decision", "reviewer")):
         name = row["generated_name"]
-        if (name in review or name.casefold() not in mapping or row["decision"] not in {"accept", "reject"}
-                or not row["reviewer"].strip()):
+        if (not name or name in review or name.casefold() not in mapping
+                or row["decision"] not in {"accept", "reject"} or not (row["reviewer"] or "").strip()):
             raise ValueError(f"Invalid or duplicate preservation decision: {row}")
+        item = mapping[name.casefold()]
+        if "review_token" in item:
+            binding = digest({key: value for key, value in item.items() if key != "review_token"})
+            if row.get("review_token") != binding or item["review_token"] != binding:
+                raise ValueError(f"Review token does not match the source and annotation manifest: {name}")
         review[name] = row
     files = images_in(translated)
-    if {image.name for image in files} != review.keys():
+    names = {image.name for image in files}
+    if (not review.keys() <= names) or (not partial and names != review.keys()):
         raise ValueError("Every generated image must have exactly one preservation decision")
     if not files:
         raise ValueError("Translated directory has no images")
     used = []
     for image in files:
+        if image.name not in review:
+            continue
         row = mapping[image.name.casefold()]
         if row["generated_name"] != image.name:
             raise ValueError(f"Generated image filename differs from its manifest: {image}")
         checksum = sha256(image)
-        if checksum != review[image.name]["sha256"]:
+        if checksum != review[image.name]["sha256"] or checksum != row.get("sha256", checksum):
             raise ValueError(f"Reviewed image has changed: {image}")
+        if partial and review[image.name]["decision"] == "reject":
+            continue
         label = (manifest_path.parent / row["input_label"]).resolve()
         if not label.is_relative_to(manifest_path.parent):
             raise ValueError(f"Manifest label resolves outside its artifact: {label}")
+        for path, key in ((label, "label_sha256"), (Path(row["source_image"]), "source_sha256"),
+                          (Path(row["source_label"]), "source_label_sha256")):
+            if key in row and sha256(path) != row[key]:
+                raise ValueError(f"Reviewed input or label has changed: {path}")
         boxes = read_boxes(label, len(CLASSES))
         geometry = Geometry(**row["geometry"])
         original = read_boxes(row["source_label"], len(CLASSES))
@@ -100,8 +115,13 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
                 shutil.copy2(label, stage / "labels" / f"{image.stem}.txt")
                 provenance.append({**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]})
             write_json(stage / "manifest.json", provenance)
-    log("synthetic_pool_complete", output=output, used=len(used), rejected=len(files)-len(used))
-    return {"used": len(used), "rejected": len(files)-len(used)}
+    rejected = len(review) - len(used)
+    log("synthetic_pool_complete", output=output, used=len(used), rejected=rejected,
+        unreviewed=len(files)-len(review))
+    counts = {"used": len(used), "rejected": rejected}
+    if partial:
+        counts["unreviewed"] = len(files) - len(review)
+    return counts
 
 
 if __name__ == "__main__":
@@ -111,6 +131,7 @@ if __name__ == "__main__":
     parser.add_argument("--translated-dir", required=True)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--review", required=True)
+    parser.add_argument("--partial", action="store_true", help="Export only reviewed accept decisions")
     args = parser.parse_args()
     make_synthetic_dataset(load_config(args.config), args.generator, args.translated_dir,
-                           args.manifest, args.review)
+                           args.manifest, args.review, partial=args.partial)

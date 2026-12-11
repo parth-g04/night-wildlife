@@ -13,13 +13,13 @@ CROP_FRACTIONS = (.03, .05, .07, .10)
 CROP_COLORS = ("#ffe04c", "#ff8c1a", "#ff4672", "#a868ff")
 
 
-def sheet(path, rows, columns, tile=(340, 235)):
+def sheet(path, rows, columns, tile=(340, 235), *, page_size=5):
     """Write labeled montages. Image files used as inputs are read-only."""
     width, height = tile
     path.parent.mkdir(parents=True, exist_ok=True)
     pages = iter(rows)
     for page in range(1, 1000000):
-        batch = list(islice(pages, 5))
+        batch = list(islice(pages, page_size))
         if not batch:
             break
         canvas = Image.new("RGB", (columns*width, len(batch)*height), "#181818")

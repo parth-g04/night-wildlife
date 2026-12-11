@@ -1,0 +1,212 @@
+"""Independent stages for the nighttime wildlife GAN deadline sprint."""
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+
+from common import load_config, resolve_repo_path
+from gan_detector_handoff import handoff
+from gan_inference import NightTranslator
+from gan_v1_sprint import review_package, translate, v1_inventory
+from gan_v2_cycle import (checkpoint_complete, eligible_layouts, infer, ranked_validation, source_rows, train,
+                          v2_inference)
+from gan_v2_data import (build_directory, digest, load_v2, log, pool_index, read_json,
+                         reusable, reviewed_illumination, upstream_dir, write_json)
+from gan_v2_quality import evaluate
+from hardware import check_gpu, machine
+from make_synthetic_dataset import sha256
+from prepare_gan_v2 import prepare
+from src.scene_generation.storage import safe_id
+
+
+def admission(device):
+    import torch
+
+    if device == "auto":
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if torch.device(device).type == "cuda":
+        check_gpu(device, machine(ROOT))
+    return device
+
+
+def v2_config(cfg, root, args):
+    run = root / "v2" / safe_id(args.v2_run)
+    return {**cfg, "paths": {**cfg["paths"], "dataset": run / "dataset", "results": run / "results"},
+            "cycle_gan": {**cfg["cycle_gan"], "pilot_limit": args.pilot_limit,
+                          "pilot_epochs": args.epochs, "save_every": 1, "workers": 0,
+                          "validation_limit": args.count, "reviewed_validation_layouts_only": True}}
+
+
+def preflight(cfg, root, device):
+    upstream_dir(cfg)
+    pool_count = len(v1_inventory(cfg))
+    checkpoint = cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth"
+    checksum = sha256(checkpoint)
+    resources = machine(ROOT)
+    if not resources["torch"].get("version"):
+        raise RuntimeError(f"PyTorch is unavailable: {resources['torch']}")
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"Sprint output must be a directory: {root}")
+    volume = next(path for path in (root, *root.parents) if path.is_dir())
+    log("preflight", root=root, train_day=pool_count, checkpoint=checkpoint, sha256=checksum,
+        device=admission(device), free_gib=round(shutil.disk_usage(volume).free / 2**30, 2),
+        torch=resources["torch"], rollout="review snapshot can start as soon as an item completes")
+
+
+def app_smoke(cfg, root, device, image=None):
+    source = resolve_repo_path(image) if image else v1_inventory(cfg)[0].image
+    checkpoint = cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth"
+    upstream = upstream_dir(cfg)
+    selected_device = admission(device)
+    signature = digest([1, sha256(source), sha256(checkpoint), cfg["cycle_gan"]["commit"], selected_device])
+    output = root / "app_smoke" / signature[:12]
+    if not reusable(output, signature):
+        translator = NightTranslator(checkpoint, upstream=upstream, device=selected_device)
+        with build_directory(output, signature) as stage, source.open("rb") as upload:
+            image, metadata = translator.translate(upload)
+            if image.size != (256, 256) or image.mode != "RGB":
+                raise ValueError(f"Unexpected application output: {image.mode} {image.size}")
+            image.save(stage / "night.png")
+            write_json(stage / "metadata.json", metadata)
+    log("application_smoke", image=output / "night.png", metadata=read_json(output / "metadata.json"))
+
+
+def evaluate_pilot(cfg, epoch, count, compare_v1):
+    name = "v2_ir_pilot"
+    results = cfg["paths"]["results"]
+    run = results / "runs" / name
+    if not checkpoint_complete(run / "checkpoints" / name, epoch):
+        raise FileNotFoundError(f"Complete V2 IR epoch {epoch} required under {run}")
+    admission("cuda:0")
+    pool = pool_index(cfg)
+    entries = ranked_validation(cfg, pool)
+    if len(entries) != count:
+        raise ValueError(f"Approve crops for at least {count} validation-day images. Found {len(entries)}")
+    reviewed_ir = [pool[key] for key, domain in reviewed_illumination(cfg, pool).items()
+                   if key[0] == "val_night" and domain == "night_ir"]
+    approved_ir = sum(1 for _ in eligible_layouts(cfg, pool, reviewed_ir))
+    if approved_ir < count:
+        raise ValueError(f"Review at least {count} IR validation references. Found {approved_ir}")
+    v2_inference(cfg, "ir", "pilot", epoch)
+    metrics = evaluate(cfg, "v2", "ir", "pilot", epoch, count, paired=True)
+    log("v2_ir_metrics", file=metrics, values=read_json(metrics))
+    if compare_v1:
+        infer(cfg, list(source_rows(cfg, entries, 256, None)), 256,
+              cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth", results / "compare_v1" / "40")
+        baseline = evaluate(cfg, "v1", "ir", "pilot", 40, count, paired=True, v1_ir_reference=True)
+        log("matched_v1_metrics", file=baseline, values=read_json(baseline))
+
+
+def summary(root, package, export_name, cfg):
+    report = root / "handoffs" / export_name / "validation" / "report.json"
+    results = cfg["paths"]["results"]
+    log("sprint_summary", root=root, published_v1_items=len(list((root / "items").glob("v1_*/_complete.json"))),
+        review_package=package / "index.html" if package.is_dir() else None,
+        dataset_report=report if report.is_file() else None,
+        v2_prepared=(cfg["paths"]["dataset"] / "_complete.json").is_file(),
+        v2_checkpoints=sorted(results.glob("runs/v2_ir_pilot/checkpoints/v2_ir_pilot/*_net_G_A.pth")),
+        metrics=[dict(path=path, **read_json(path)) for path in sorted(results.glob("evaluation/*/*/metrics.json"))],
+        application_smokes=sorted(root.glob("app_smoke/*/metadata.json")))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", default="configs/gan_v2.yaml")
+    parser.add_argument("--root", default="results/gan_deadline/v1_epoch40_seed42")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--package", default="first500")
+    parser.add_argument("--export-name", default="first500")
+    parser.add_argument("--v2-run", default="ir_deadline")
+    stages = parser.add_subparsers(dest="stage", required=True)
+    stages.add_parser("preflight").add_argument("--device", default="auto")
+    generation = stages.add_parser("v1-translate")
+    generation.add_argument("--limit", choices=("250", "500", "1000", "full"), default="500")
+    generation.add_argument("--batch-size", type=int, default=8)
+    generation.add_argument("--device", default="auto")
+    stages.add_parser("review-package")
+    export = stages.add_parser("export-approved")
+    export.add_argument("--review", required=True)
+    export.add_argument("--dgx-config", default="configs/dgx.yaml")
+    export.add_argument("--detector-config", default="configs/detector_experiments.yaml")
+    stages.add_parser("v2-prepare")
+    pilot = stages.add_parser("v2-pilot")
+    pilot.add_argument("--pilot-limit", type=int, default=150)
+    pilot.add_argument("--epochs", type=int, nargs=2, default=[1, 1], metavar=("CONSTANT", "DECAY"))
+    quality = stages.add_parser("v2-evaluate")
+    quality.add_argument("--epoch", type=int, default=2)
+    quality.add_argument("--count", type=int, default=32)
+    quality.add_argument("--compare-v1", action="store_true")
+    app = stages.add_parser("app-smoke")
+    app.add_argument("--device", default="cpu")
+    app.add_argument("--image", help="Use this file as a simulated application upload")
+    stages.add_parser("summary")
+    args = parser.parse_args(argv)
+    os.environ["PYTHONUNBUFFERED"] = "1"
+    os.environ.setdefault("WANDB_MODE", "disabled")
+    try:
+        cfg = load_v2(args.config)
+        root = resolve_repo_path(args.root)
+        for source in cfg["paths"].values():
+            if source == root or root in source.parents or source in root.parents:
+                raise ValueError(f"Sprint root overlaps an existing GAN input or output: {source}")
+        package = root / "review" / safe_id(args.package)
+        export_name = safe_id(args.export_name)
+        args.count = getattr(args, "count", 32)
+        args.epochs = getattr(args, "epochs", [1, 1])
+        args.pilot_limit = getattr(args, "pilot_limit", 150)
+        pilot_cfg = v2_config(cfg, root, args)
+        pilot_cfg["seed"] = args.seed
+        cfg["seed"] = args.seed
+        log("stage_start", stage=args.stage, root=root)
+        if args.stage == "preflight":
+            preflight(cfg, root, args.device)
+        elif args.stage == "v1-translate":
+            translate(cfg, root, 0 if args.limit == "full" else int(args.limit), args.seed,
+                      args.batch_size, args.device, admission)
+        elif args.stage == "review-package":
+            review_package(root, package, ROOT / "scripts/gan_review.html")
+        elif args.stage == "export-approved":
+            report = handoff(load_config(args.dgx_config), cfg, root, package, resolve_repo_path(args.review),
+                             export_name, args.detector_config, args.seed)
+            log("validated_detector_dataset", report=report)
+        elif args.stage == "v2-prepare":
+            prepare(pilot_cfg, style="ir")
+        elif args.stage == "v2-pilot":
+            if platform.system() != "Linux":
+                raise RuntimeError("V2 pilot training runs on the Linux DGX")
+            if min(*args.epochs, args.pilot_limit) < 1:
+                raise ValueError("Pilot size and both epoch counts must be positive")
+            dataset = pilot_cfg["paths"]["dataset"]
+            if not (dataset / "_complete.json").is_file():
+                raise FileNotFoundError(f"Run v2-prepare with reviewed IR inputs first: {dataset}")
+            admission("cuda:0")
+            train(pilot_cfg, "ir", "pilot")
+        elif args.stage == "v2-evaluate":
+            if args.count < 2 or args.epoch < 1:
+                raise ValueError("Evaluation needs at least two samples and a positive checkpoint epoch")
+            evaluate_pilot(pilot_cfg, args.epoch, args.count, args.compare_v1)
+        elif args.stage == "app-smoke":
+            app_smoke(cfg, root, args.device, args.image)
+        else:
+            summary(root, package, export_name, pilot_cfg)
+    except KeyboardInterrupt:
+        log("stage_interrupted", stage=args.stage)
+        return 130
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, yaml.YAMLError,
+            subprocess.CalledProcessError) as exc:
+        log("stage_failed", stage=args.stage, error=str(exc))
+        return 1
+    log("stage_complete", stage=args.stage)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>V1 translation review</title>
+<style>
+  body { margin: 2rem auto; max-width: 1100px; padding: 0 1rem; font: 16px system-ui; color: #f4f6f7; background: #12181c }
+  label, button, select { margin: .3rem; font: inherit }
+  button, select, input { padding: .4rem }
+  .images { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
+  figure { margin: 0 }
+  img { width: 100%; height: min(37vw, 340px); object-fit: contain; background: #07090b }
+  #flags { color: #ffce88; min-height: 1.5em }
+  #notice { color: #aee2fb }
+</style>
+<h1>V1 translation review</h1>
+<p>Accept only when target visibility, counts, and box alignment are preserved. Flags are automated screening signals. Export your decisions before closing.</p>
+<label>Reviewer <input id="reviewer" autocomplete="name"></label>
+<label>Show <select id="filter"><option value="all">All</option><option value="pending">Unreviewed</option>
+<option value="flagged">Flagged</option></select></label>
+<button id="download">Download review CSV</button>
+<label>Import review CSV <input id="import" type="file" accept=".csv,text/csv"></label>
+<p id="notice" role="status"></p>
+<h2 id="filename"></h2>
+<p id="flags"></p>
+<div class="images">
+  <figure><img id="original" alt="Original daytime image"><figcaption>Original daytime image</figcaption></figure>
+  <figure><img id="fake" alt="Generated nighttime image"><figcaption>Generated image</figcaption></figure>
+  <figure><img id="boxed" alt="Generated image with expected boxes"><figcaption>Expected boxes</figcaption></figure>
+</div>
+<p><button id="previous">Previous ←</button><button id="next">Next →</button>
+<button id="accept">Accept (A)</button><button id="reject">Reject (R)</button>
+<button id="clear">Clear decision</button></p>
+<script id="data" type="application/json">__REVIEW_DATA__</script>
+<script>
+const byId = id => document.getElementById(id);
+const {id, cards} = JSON.parse(byId("data").textContent);
+const fields = ["generated_name", "sha256", "decision", "reviewer", "review_token"];
+const byName = new Map(cards.map(card => [card.generated_name, card]));
+const key = "gan-v1-review-" + id;
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(key) || "{}"); } catch {}
+const decisions = new Map(Object.entries(saved.decisions || {}).filter(([name, row]) =>
+  byName.get(name)?.review_token === row.review_token));
+byId("reviewer").value = saved.reviewer || "";
+let index = 0;
+const visible = () => cards.filter(card => {
+  const filter = byId("filter").value;
+  return filter === "all" || (filter === "flagged" && card.flags.length) ||
+    (filter === "pending" && !decisions.has(card.generated_name));
+});
+function draw() {
+  const shown = visible();
+  index = Math.max(0, Math.min(index, shown.length - 1));
+  const card = shown[index];
+  const decision = card && decisions.get(card.generated_name);
+  byId("filename").textContent = card ? card.filename : "No images in this view";
+  byId("notice").textContent = `${decisions.size} of ${cards.length} reviewed · ${card ? index + 1 : 0} of ${shown.length} in view`
+    + (decision ? ` · ${decision.decision} by ${decision.reviewer}` : "");
+  byId("flags").textContent = card ? `${card.annotation_count} expected boxes · ${card.flags.join(", ") || "No advisory flags"}` : "";
+  for (const folder of ["original", "fake", "boxed"]) {
+    if (card) byId(folder).src = folder + "/" + encodeURIComponent(card.generated_name);
+    else byId(folder).removeAttribute("src");
+  }
+  byId("accept").disabled = !card || !card.annotation_count;
+  byId("reject").disabled = !card;
+  byId("clear").disabled = !decision;
+}
+function store() {
+  try { localStorage.setItem(key, JSON.stringify({reviewer: byId("reviewer").value, decisions: Object.fromEntries(decisions)})); }
+  catch { byId("notice").textContent += " · Browser storage unavailable. Download the CSV to save."; }
+}
+function choose(decision) {
+  const card = visible()[index];
+  const reviewer = byId("reviewer").value.trim();
+  if (!card || (decision === "accept" && !card.annotation_count)) return;
+  if (!reviewer) { byId("reviewer").focus(); byId("notice").textContent = "Enter a reviewer name."; return; }
+  decisions.set(card.generated_name, {generated_name: card.generated_name, sha256: card.sha256,
+    review_token: card.review_token, decision, reviewer});
+  if (byId("filter").value !== "pending") index++;
+  draw();
+  store();
+}
+byId("filter").onchange = () => { index = 0; draw(); };
+byId("reviewer").onchange = store;
+byId("previous").onclick = () => { index--; draw(); };
+byId("next").onclick = () => { index++; draw(); };
+byId("accept").onclick = () => choose("accept");
+byId("reject").onclick = () => choose("reject");
+byId("clear").onclick = () => { const card = visible()[index]; if (card) decisions.delete(card.generated_name); draw(); store(); };
+byId("download").onclick = () => {
+  const quote = value => '"' + String(value).replaceAll('"', '""') + '"';
+  const rows = [fields.join(","), ...Array.from(decisions.values(), row => fields.map(key => quote(row[key])).join(","))];
+  const url = URL.createObjectURL(new Blob([rows.join("\r\n") + "\r\n"], {type: "text/csv"}));
+  const link = document.createElement("a"); link.href = url; link.download = "review.csv"; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+byId("import").onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const [header, ...lines] = (await file.text()).trim().split(/\r?\n/);
+    if (header !== fields.join(",")) throw new Error("Choose a CSV downloaded from this review interface.");
+    let imported = 0, skipped = 0;
+    for (const line of lines) {
+      const values = line.match(/"(?:[^"]|"")*"/g) || [];
+      if (values.length !== fields.length || values.join(",") !== line) { skipped++; continue; }
+      const row = Object.fromEntries(fields.map((field, i) => [field, values[i].slice(1, -1).replaceAll('""', '"')]));
+      const card = byName.get(row.generated_name);
+      if (!card || row.sha256 !== card.sha256 || row.review_token !== card.review_token || !row.reviewer.trim() ||
+          !["accept", "reject"].includes(row.decision) || (row.decision === "accept" && !card.annotation_count) ||
+          decisions.has(row.generated_name)) { skipped++; continue; }
+      decisions.set(row.generated_name, row);
+      imported++;
+    }
+    draw();
+    store();
+    byId("notice").textContent += ` · Imported ${imported}, skipped ${skipped}`;
+  } catch (error) {
+    byId("notice").textContent = error.message;
+  } finally {
+    event.target.value = "";
+  }
+};
+document.addEventListener("keydown", event => {
+  if (event.ctrlKey || event.metaKey || ["INPUT", "SELECT", "BUTTON"].includes(event.target.tagName)) return;
+  const button = {ArrowLeft: "previous", ArrowRight: "next", a: "accept", r: "reject"}[event.key];
+  if (button) { event.preventDefault(); byId(button).click(); }
+});
+draw();
+</script>
+</html>
