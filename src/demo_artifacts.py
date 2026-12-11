@@ -178,8 +178,40 @@ def discover_detectors(paths):
 
 
 def selectable_runs(runs, profile, historical=False):
-    return [run for run in runs if run.profile == profile and run.checkpoint
-            and (historical or run.isolation == "Leakage-screened")]
+    return sorted((run for run in runs if run.profile == profile and run.checkpoint
+                   and (historical or run.isolation == "Leakage-screened")),
+                  key=lambda run: (run.detector != "yolov8m", run.isolation != "Leakage-screened",
+                                   run.experiment != "D", run.seed != 42, run.title))
+
+
+def read_training_validation(run):
+    """Show the last reported epoch from the canonical trainer publication."""
+    stage = run.folder / "training"
+    marker_path = safe_file(stage, "_complete.json")
+    if checksum(marker_path) != run.training_hash:
+        raise ValueError("Training publication changed")
+    marker = read_json(marker_path)
+    history = published_document(stage, "history.json", marker)
+    composition = published_document(stage, "composition.json", marker)
+    keys = (("val_mAP50", "val_mAP50-95") if run.detector == "fasterrcnn_r50_fpn"
+            else ("metrics/mAP50(B)", "metrics/mAP50-95(B)"))
+    scored = []
+    for row in history:
+        epoch = number(row.get("epoch"))
+        ap50, ap = (number(row.get(key)) for key in keys)
+        if epoch is not None and epoch > 0 and int(epoch) == epoch and (
+                ap50 is not None or ap is not None):
+            scored.append((int(epoch), ap50, ap))
+    if not scored:
+        return None
+    epoch, ap50, ap = max(scored, key=lambda row: row[0])
+    splits = composition.get("splits", {})
+    fingerprints = composition.get("split_fingerprints", {})
+    return {"Epoch": epoch, "mAP50": ap50, "mAP50–95": ap,
+            "Training images": splits.get("train", {}).get("images"),
+            "Validation images": splits.get("val", {}).get("images"),
+            "Train fingerprint": fingerprints.get("train"), "Validation fingerprint": fingerprints.get("val"),
+            "Trainer evaluator": "Torchvision + COCO AP" if run.detector == "fasterrcnn_r50_fpn" else "Ultralytics"}
 
 
 def read_evaluation(run, stage):

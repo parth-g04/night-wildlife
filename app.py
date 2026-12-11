@@ -6,7 +6,7 @@ import streamlit as st
 
 from src.demo_artifacts import (ARTIFACT_ERRORS, comparison_key, configured_paths, discover_detectors,
                                 gan_results, historical_results, metric_row, number, per_class_metrics,
-                                read_evaluation, scene_identity, selectable_runs, stamp)
+                                read_evaluation, read_training_validation, scene_identity, selectable_runs, stamp)
 from src.demo_inference import (category_options, decode_upload, detect, generate_scene, input_id,
                                 load_detector, load_scene, translated, translator)
 from src.scene_generation.composition import Rejected
@@ -40,6 +40,11 @@ def catalog(paths, refresh):
 @st.cache_data(ttl=30, max_entries=64, show_spinner=False)
 def evaluation(run, stage, revision):
     return read_evaluation(run, stage)
+
+
+@st.cache_data(ttl=30, max_entries=64, show_spinner=False)
+def training_validation(run, revision):
+    return read_training_validation(run)
 
 
 @st.cache_data(ttl=30, max_entries=8, show_spinner=False)
@@ -224,16 +229,17 @@ def controlled(paths):
 
 def detection_page(paths, runs):
     heading("Wildlife detection", "Inspect model predictions on an upload or on an image created in this session.")
-    profile = st.radio("Checkpoint profile", ("pilot", "full", "smoke"), horizontal=True, key="detector_profile")
+    default_profile = int(not selectable_runs(runs, "pilot") and bool(selectable_runs(runs, "full")))
+    profile = st.radio("Checkpoint profile", ("pilot", "full", "smoke"), index=default_profile,
+                       horizontal=True, key="detector_profile")
     historical = st.checkbox("Include historical protocol checkpoints", key="historical_checkpoints")
     choices = selectable_runs(runs, profile, historical)
     if not choices:
         st.info(f"No published compatible {profile} checkpoints are available for this selection.")
         return
-    arch = st.selectbox("Architecture", sorted({run.detector for run in choices}))
+    arch = st.selectbox("Architecture", list(dict.fromkeys(run.detector for run in choices)))
     by_key = {run.key: run for run in choices if run.detector == arch}
-    key = st.selectbox("Trained checkpoint", list(by_key), index=None,
-                       format_func=lambda value: by_key[value].title, placeholder="Choose a completed run")
+    key = st.selectbox("Trained checkpoint", list(by_key), format_func=lambda value: by_key[value].title)
     if profile == "smoke":
         st.warning("Smoke checkpoints verify the training pipeline. Their predictions are for diagnostics.")
     inputs = {"Upload photo": None}
@@ -278,6 +284,7 @@ def detection_page(paths, runs):
 
 def results_page(paths, runs, refresh):
     heading("Research results", "Compare published evaluations within a shared held-out inventory and protocol.")
+    st.subheader("Standalone evaluation")
     groups = defaultdict(list)
     invalid = 0
     for run in runs:
@@ -328,6 +335,24 @@ def results_page(paths, runs, refresh):
         st.info("No verified detector metrics are available yet. Experiments A, B, C_V1, D and E are pending here.")
     if invalid:
         st.caption(f"{invalid} published evaluation record(s) failed validation and were omitted.")
+    st.subheader("Training-time validation · preliminary")
+    st.caption("Last epoch with recorded validation AP. Trainer evaluators can differ across architectures. "
+               "These values stay separate from standalone evaluation and may differ from the selected best checkpoint.")
+    training_rows = []
+    for run in runs:
+        if run.profile != "pilot" or run.isolation != "Leakage-screened":
+            continue
+        try:
+            row = training_validation(run, stamp(run.folder / "training/history.json"))
+        except ARTIFACT_ERRORS:
+            continue
+        if row:
+            training_rows.append({"Dataset": run.dataset, "Experiment": run.experiment, "Detector": run.detector,
+                                  "Profile": run.profile, "Seed": run.seed, "Run": run.key, **row})
+    if training_rows:
+        st.dataframe(training_rows, hide_index=True, width="stretch")
+    else:
+        st.info("No published leakage-screened pilot training-time validation history was found.")
     st.subheader("GAN image-distribution metrics")
     distribution = gan_metrics(paths, refresh)
     if distribution:

@@ -9,9 +9,9 @@ import pytest
 import yaml
 
 from src import demo_inference
-from src.demo_artifacts import (Paths, comparison_key, discover_detectors, metric_row, per_class_metrics, read_evaluation,
-                                selectable_runs, stamp)
-from src.scene_generation.storage import checksum, publish, write_json
+from src.demo_artifacts import (Paths, comparison_key, configured_paths, discover_detectors, metric_row,
+                                per_class_metrics, read_evaluation, read_training_validation, selectable_runs, stamp)
+from src.scene_generation.storage import checksum, publish, read_json, write_json
 from test_scene_generation import pilot
 from test_scene_generation_v2 import reviewed_v2
 
@@ -50,7 +50,9 @@ def published(tmp_path):
     for profile, screened in (("pilot", True), ("smoke", True), ("full", False)):
         profile_root = root / "serengeti/D/seed_42" / profile
         prepared = profile_root / "prepared"
-        composition = dict(dataset="serengeti", profile=profile, seed=42)
+        composition = dict(dataset="serengeti", profile=profile, seed=42,
+                           splits={"train": {"images": 50}, "val": {"images": 9}},
+                           split_fingerprints={"train": "train-sha", "val": "val-sha"})
         if screened:
             composition["eligibility"] = {"excluded": 3}
         with publish(prepared, "data", recipe={"inputs": {"eligibility": "clean"} if screened else {}}) as stage:
@@ -64,6 +66,10 @@ def published(tmp_path):
         with publish(training, "trained") as stage:
             (stage / "best.pt").write_bytes(b"fixture")
             write_json(stage / "composition.json", composition)
+            write_json(stage / "history.json", [
+                {"epoch": 1, "metrics/mAP50(B)": .6, "metrics/mAP50-95(B)": .48},
+                {"epoch": 2, "metrics/mAP50(B)": .5, "metrics/mAP50-95(B)": .41},
+            ])
             write_json(stage / "training.json", {"prepared_sha256": base_hash,
                        "checkpoint_sha256": checksum(stage / "best.pt"), "settings": {
                            "family": "yolo", "num_classes": len(names), "image_size": 640,
@@ -229,3 +235,49 @@ def test_streamlit_shows_published_cohort(published, monkeypatch):
     rows = app.dataframe[0].value.to_dict("records")
     assert rows[0]["Detector"] == "yolov8m" and rows[0]["mAP50"] == pytest.approx(.45)
     assert any(row["Experiment"] == "C_V1" and row["Status"] == "Pending in this cohort" for row in rows)
+
+
+def test_dgx_pilot_defaults_and_training_histories(published, monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    yolo = selectable_runs(discover_detectors(published)[0], "pilot")[0]
+    composition = read_json(yolo.folder / "training/composition.json")
+    for detector, family, metrics in [
+        ("fasterrcnn_r50_fpn", "fasterrcnn", {"val_mAP50": .32, "val_mAP50-95": .16}),
+        ("rtdetr_l", "rtdetr", {"metrics/mAP50(B)": .22, "metrics/mAP50-95(B)": .11}),
+    ]:
+        folder = yolo.folder.parent / detector
+        native = folder / "work/native_001/weights"
+        native.mkdir(parents=True)
+        (native / "best.pt").write_bytes(b"duplicate fixture")
+        with publish(folder / "training", "trained") as stage:
+            (stage / "best.pt").write_bytes(b"fixture")
+            write_json(stage / "composition.json", composition)
+            write_json(stage / "history.json", [{"epoch": 8, **metrics}])
+            info = read_json(yolo.folder / "training/training.json")
+            info["settings"]["family"] = family
+            write_json(stage / "training.json", info)
+    runs = selectable_runs(discover_detectors(published)[0], "pilot")
+    assert [run.detector for run in runs] == ["yolov8m", "fasterrcnn_r50_fpn", "rtdetr_l"]
+    assert all(run.checkpoint.parent.name == "training" for run in runs)
+    assert read_training_validation(runs[0])["Epoch"] == 2
+    assert read_training_validation(runs[0])["mAP50"] == pytest.approx(.5)
+    assert read_training_validation(runs[1])["mAP50"] == pytest.approx(.32)
+    assert read_training_validation(runs[2])["mAP50–95"] == pytest.approx(.11)
+    monkeypatch.setenv("NIGHTWILDLIFE_RESULTS", str(published.results))
+    monkeypatch.delenv("NIGHTWILDLIFE_SCENE_RUN", raising=False)
+    assert configured_paths().scene_run == published.results / "scene_generation/pilot_cross_v2_anatomy_review"
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20).run()
+    app.radio(key="workspace").set_value("Wildlife detection").run()
+    assert not app.exception
+    assert app.selectbox[0].value == "yolov8m"
+    assert app.selectbox[1].value == yolo.key
+    assert set(app.selectbox[0].options) == {run.detector for run in runs}
+    app.radio(key="workspace").set_value("Research results").run()
+    assert not app.exception
+    standalone = app.dataframe[0].value
+    assert set(standalone["Detector"].dropna()) == {"yolov8m"}
+    training = next(table.value for table in app.dataframe if "Trainer evaluator" in table.value.columns)
+    assert set(training["Detector"]) == {run.detector for run in runs}
+    assert set(training["Validation fingerprint"]) == {"val-sha"}
