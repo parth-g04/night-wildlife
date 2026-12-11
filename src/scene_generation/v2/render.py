@@ -18,6 +18,11 @@ def perspective_height(y, ground, cfg, prior):
                     * d ** cfg["perspective_exponent"])
 
 
+def source_keys(item):
+    row = item["source"]
+    return {(row["dataset"], row["image_id"].casefold()), ("pixels", row["pixel_sha256"])}
+
+
 def luma(rgb):
     return rgb @ np.array([.299, .587, .114], dtype=np.float32)
 
@@ -101,6 +106,23 @@ class SceneGenerator:
         margin = self.cfg["placement"]["ground_margin"]
         return x0+(x1-x0)*margin, y0+(y1-y0)*margin, x1-(x1-x0)*margin, y1-(y1-y0)*margin
 
+    def compatible(self, item, background):
+        if (item["source"]["dataset"] != self.cfg["animal_dataset"]
+                or background["source"]["dataset"] != self.cfg["background_dataset"]
+                or item["illumination"] != background["illumination"]
+                or source_keys(item) & source_keys(background)):
+            return False
+        rules = self.cfg["placement"]
+        _, top, _, bottom = self.bounds(background)
+        prior = self.cfg["layout"]["relative_size"].get(item["class"], 1)
+        width, height = background["size"]
+        aw, ah = item["size"]
+        lower = max((rules["min_dimensions"][0]-.5)/aw, (rules["min_dimensions"][1]-.5)/ah)
+        upper = min(rules["max_upscale"], (width-2)/aw, rules["max_height_fraction"]*height/ah)
+        smallest = perspective_height(top, background["ground"], rules, prior)*height/ah*(1-rules["jitter"])
+        largest = perspective_height(bottom, background["ground"], rules, prior)*height/ah*(1+rules["jitter"])
+        return max(lower, smallest) <= min(upper, largest)
+
     def geometry(self, layout, render=False):
         safe_id(layout["id"])
         bg = self.backgrounds[layout["background_id"]]
@@ -117,13 +139,18 @@ class SceneGenerator:
         ordered = sorted(objects, key=lambda obj: (obj["position"][1], obj["position"][0]))
         if len({obj["asset_id"] for obj in ordered}) != len(ordered):
             raise Rejected("Repeated asset")
+        used_sources = source_keys(bg)
         masks, patches, anchors = [], [], []
         max_overlap = 0
         for obj in ordered:
             item = self.assets[obj["asset_id"]]
             approved(item)
-            if item["illumination"] != style or item["source_class_id"] != obj["category_id"]:
+            if not self.compatible(item, bg) or item["source_class_id"] != obj["category_id"]:
                 raise Rejected("Incompatible asset class or illumination")
+            keys = source_keys(item)
+            if keys & used_sources:
+                raise Rejected("Repeated original source image")
+            used_sources.update(keys)
             x, y = obj["position"]
             if not x0 <= x <= x1 or not y0 <= y <= y1:
                 raise Rejected("Contact outside safe ground")
@@ -189,16 +216,16 @@ class SceneGenerator:
             raise ValueError("Provide one asset per category")
         limits = self.cfg["placement"]
         for _ in range(limits["attempts"]):
-            used, objects = set(), []
+            used, objects = source_keys(bg), []
             x0, y0, x1, y1 = self.bounds(bg)
             for i, category in enumerate(categories):
                 options = [a for _, a in sorted(self.assets.items()) if a["class"] == category
-                           and a["illumination"] == bg["illumination"] and a["id"] not in used
-                           and (asset_ids is None or a["id"] == asset_ids[i])]
+                           and (asset_ids is None or a["id"] == asset_ids[i])
+                           and self.compatible(a, bg) and not source_keys(a) & used]
                 if not options:
                     raise Rejected(f"Insufficient reviewed {category} assets for {bg['illumination']}")
                 asset = rng.choice(options)
-                used.add(asset["id"])
+                used.update(source_keys(asset))
                 point = placements[i] if placements is not None else (rng.uniform(x0, x1), rng.uniform(y0, y1))
                 objects.append(dict(asset_id=asset["id"], category_id=asset["source_class_id"],
                                     position=list(point), scale_jitter=rng.uniform(1-limits["jitter"], 1+limits["jitter"]),

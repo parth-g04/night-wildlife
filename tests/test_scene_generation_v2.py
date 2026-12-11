@@ -16,9 +16,9 @@ from src.scene_generation.library import save_mask
 from src.scene_generation.review import FIELDS
 from src.scene_generation.v2 import load_generator
 from src.scene_generation.v2.__main__ import DEFAULT, main, settings
-from src.scene_generation.v2.assets import measure
-from src.scene_generation.v2.quality import assess, proposals, screen
-from src.scene_generation.v2.render import harmonize, perspective_height
+from src.scene_generation.v2.assets import mask_defects, measure
+from src.scene_generation.v2.quality import assess, compatibility, proposals, screen
+from src.scene_generation.v2.render import SceneGenerator, harmonize, perspective_height
 
 from test_scene_generation import accept, call, pilot
 
@@ -55,6 +55,33 @@ def test_asset_boundary_and_fragment_defects(tmp_path):
     assert "source_boundary_truncation" in result["reasons"]
     assert "possible_anatomical_incompleteness" in result["warnings"]
     assert result["measurements"]["holes"] > .10 and result["measurements"]["fragments"] > 0
+
+
+def test_irregular_animal_silhouette_distinguishes_exterior_from_holes(tmp_path):
+    from src.scene_generation.library import load_mask
+
+    y, x = np.ogrid[:96, :144]
+    trunk = ((x-70)/53)**2 + ((y-43)/26)**2 < 1
+    head = ((x-119)/23)**2 + ((y-37)/19)**2 < 1
+    legs = (y >= 54) & (y < 90) & (((x > 28) & (x < 45)) | ((x > 93) & (x < 109)))
+    animal = trunk | head | legs
+    path = tmp_path / "silhouette.png"
+    save_mask(path, animal)
+    assert np.array_equal(load_mask(path, (144, 96)), animal)
+    with pytest.raises(ValueError, match="Invalid binary mask"):
+        load_mask(path, (96, 144))
+    assert mask_defects(animal) == (0, 0)
+    # A small enclosed opening is measured accurately without filling the source mask.
+    opening = ((x-65)/6)**2 + ((y-48)/7)**2 < 1
+    with_opening = animal & ~opening
+    fragments, holes = mask_defects(with_opening)
+    assert fragments == 0 and holes == pytest.approx(opening.sum()/animal.sum())
+    assert 0 < holes < settings(DEFAULT, "pilot")["asset_quality"]["max_holes"]
+    large_gap = ((x-70)/39)**2 + ((y-43)/18)**2 < 1
+    assert mask_defects(animal & ~large_gap)[1] > settings(DEFAULT, "pilot")["asset_quality"]["max_holes"]
+    disconnected = animal | ((y < 8) & (x < 12))
+    assert mask_defects(disconnected)[0] > 0
+    assert not with_opening[48, 65]
 
 
 def test_local_ir_and_rgb_harmonization():
@@ -100,7 +127,7 @@ def reviewed_v2(pilot, tmp_path):
     return path, output, old, args, sources
 
 
-def test_scene_geometry_determinism_negative_and_budget(reviewed_v2):
+def test_scene_geometry_determinism_negative_and_budget(reviewed_v2, monkeypatch):
     path, output, _, _, _ = reviewed_v2
     engine = load_generator(path)
     bg = next(bg for bg in engine.backgrounds.values() if bg["illumination"] == "ir")
@@ -130,6 +157,24 @@ def test_scene_geometry_determinism_negative_and_budget(reviewed_v2):
     assert report["aggregate"]["attempted"] == 24
     assert sum(report["aggregate"]["statuses"].values()) == 24
     assert proposals(engine, 36) == (layouts, failures)
+    positive = [layout for layout in layouts if layout["objects"]]
+    assert {1, 2} <= {layout["expected_count"] for layout in positive}
+    assert len({layout["background_id"] for layout in positive}) < len(positive)
+    cross_cfg = {**engine.cfg, "background_dataset": "iwildcam"}
+    cross_bg = [{**item, "source": {**item["source"], "dataset": "iwildcam"}}
+                for item in engine.backgrounds.values()]
+    cross = SceneGenerator(cross_cfg, list(engine.assets.values()), cross_bg, engine.measurements)
+    pairs, readiness = compatibility(cross)
+    assert readiness["positive_ready"] and pairs[bg["id"]][1] > 0
+    assert readiness["by_style"]["ir"]["backgrounds"][0]["dataset"] == "iwildcam"
+    layout_method = engine.layout
+    def force_fallback(**kw):
+        if len(kw["categories"]) > 1:
+            raise Rejected("Fixture crowding")
+        return layout_method(**kw)
+    monkeypatch.setattr(engine, "layout", force_fallback)
+    fallback, _ = proposals(engine, 12)
+    assert any(row["requested_count"] > row["expected_count"] == 1 for row in fallback)
 
 
 def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
@@ -149,6 +194,10 @@ def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
     template = storage.read_json(root / "review-candidates/items.json")
     selected = [row for row in template if row["id"] in {pos["id"], neg["id"]}]
     destination = root / "scene-decisions.csv"
+    storage.write_csv(destination, [{**row, "decision": "accept", "reviewer": "Fixture", "confirmed": "yes"}
+                                    for row in selected if row["id"] == neg["id"]], FIELDS)
+    assert main([*args, "export"]) == 3
+    assert not (root / "export").exists() and not (root / "approvals").exists()
     storage.write_csv(destination, [{**row, "decision": "accept", "reviewer": "Fixture"}
                                     for row in selected], FIELDS)
     assert main([*args, "export"]) == 1
@@ -163,6 +212,16 @@ def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
     lookup = source_lookup(load_sources("serengeti", spec))
     samples = approved_scenes("serengeti", spec, root / "export", lookup, allow_fixture=True)
     assert len(samples) == 2
+    from src.detector_experiments.__main__ import main as detector_main
+    detector = yaml.safe_load((root / "export/detector.yaml").read_text())
+    detector.update(fixture_mode=True, link_mode="copy")
+    detector["experiments"]["E"]["real"] = ["night"]
+    detector_config = root / "fixture-detector.yaml"
+    detector_config.write_text(yaml.safe_dump(detector), encoding="utf-8")
+    assert detector_main(["--config", str(detector_config), "--experiment", "E", "--profile", "full",
+                          "prepare"]) == 0
+    prepared = Path(detector["output"]) / "serengeti/E/seed_42/full/prepared"
+    assert storage.read_json(prepared / "exclusions.json")["sampled_synthetic"] == 2
     assert read_boxes(root / f"export/labels/train/{neg['id']}.txt", 5) == []
     obj = pos["instances"][0]
     coco = storage.read_json(root / "export/instances_train.json")
@@ -186,3 +245,12 @@ def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
     (root / "compose").rename(root / "compose-before-restart")
     assert main([*args, "compose", "screen", "validate", "review-scenes"]) == 0
     assert marker.stat().st_mtime_ns == before
+    config = yaml.safe_load(path.read_text())
+    config["asset_quality"]["min_pixels"] = 1000000
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert main([*args, "reuse"]) == 1
+    empty = root.parent / "empty_v2"
+    assert main([*args, "--output", str(empty), "reuse", "asset-quality", "layouts"]) == 1
+    assert storage.read_json(empty / "asset-quality/report.json")["eligible_count"] == 0
+    assert not storage.read_json(empty / "compatibility/report.json")["positive_ready"]
+    assert not (empty / "layouts").exists()

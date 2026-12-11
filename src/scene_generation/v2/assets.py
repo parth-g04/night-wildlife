@@ -99,12 +99,16 @@ def longest_run(line):
 
 
 def mask_defects(mask):
+    # Flood the exterior at native resolution so resizing cannot close thin openings.
+    # fromarray can expose read-only storage and Pillow's floodfill then returns without writing.
+    padded = np.pad(mask, 1).astype(np.uint8) * 255
+    flood = Image.frombytes("L", (padded.shape[1], padded.shape[0]), padded.tobytes())
+    ImageDraw.floodfill(flood, (0, 0), 128)
+    enclosed = int(np.count_nonzero(np.asarray(flood) == 0))
+    foreground = int(mask.sum())
     sampled = Image.fromarray(mask.astype(np.uint8) * 255)
     sampled.thumbnail((128, 128), Image.Resampling.NEAREST)
     small = np.asarray(sampled) > 0
-    flood = Image.fromarray(np.pad(small, 1).astype(np.uint8) * 255)
-    ImageDraw.floodfill(flood, (0, 0), 128)
-    enclosed = int((np.asarray(flood) == 0).sum())
     remaining = np.pad(small, 1)
     total = int(remaining.sum())
     largest = 0
@@ -122,7 +126,7 @@ def mask_defects(mask):
                     remaining[a, b] = False
                     queue.append((a, b))
         largest = max(largest, size)
-    return 1 - largest / max(total, 1), enclosed / max(total + enclosed, 1)
+    return 1 - largest / max(total, 1), enclosed / max(foreground + enclosed, 1)
 
 
 def contact(mask):
@@ -140,7 +144,7 @@ def measure(asset, directory, limits):
         raise ValueError(f"Approved mask is empty: {asset['id']}")
     with Image.open(directory / asset["rgba"]) as picture:
         rgba = np.asarray(picture.convert("RGBA"))
-    if rgba.shape[:2] != mask.shape or not np.array_equal(rgba[:, :, 3] > 0, mask):
+    if rgba.shape[:2] != mask.shape or not np.array_equal(rgba[:, :, 3], mask.astype(np.uint8)*255):
         raise ValueError(f"Approved RGBA and mask differ: {asset['id']}")
     x1, y1, x2, y2 = asset["crop_box"]
     ow, oh = asset["original_size"]
@@ -192,6 +196,11 @@ def measure(asset, directory, limits):
 def eligibility(cfg, animals):
     rows = [measure(asset, cfg["source_run"] / "assets", cfg["asset_quality"]) for asset in animals]
     counts = Counter(row["category"] for row in rows if row["eligible"])
+    styles = {style: dict(Counter(row["category"] for row in rows
+                                 if row["eligible"] and row["illumination"] == style))
+              for style in cfg["layout"]["styles"]}
     return rows, {"eligible_by_class": dict(counts), "missing_classes": sorted(
         set(cfg["datasets"][cfg["animal_dataset"]]["classes"].values()) - counts.keys()),
+        "approved_input_count": len(rows), "eligible_count": sum(counts.values()),
+        "eligible_by_style_and_class": styles,
         "reasons": dict(Counter(reason for row in rows for reason in row["reasons"]))}

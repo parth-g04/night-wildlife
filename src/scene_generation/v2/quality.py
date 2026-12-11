@@ -10,16 +10,48 @@ from ..datasets import image_details, overlap_audit
 from ..library import load_mask, mask_box
 from ..storage import read_json
 from .assets import contact
-from .render import border, luma
+from .render import border, luma, source_keys
 
 
-def proposals(generator, budget):
+def distinct_assets(options):
+    used = set()
+    for asset in options:
+        keys = source_keys(asset)
+        if not keys & used:
+            yield asset
+            used.update(keys)
+
+
+def compatibility(generator):
     cfg = generator.cfg
+    pairs = {}
+    report = {}
+    for style in cfg["layout"]["styles"]:
+        assets = [a for _, a in sorted(generator.assets.items()) if a["illumination"] == style]
+        backgrounds = []
+        for key, bg in sorted(generator.backgrounds.items()):
+            if bg["illumination"] != style:
+                continue
+            options = [a for a in assets if generator.compatible(a, bg)]
+            capacity = min(cfg["layout"]["max_animals"], sum(1 for _ in distinct_assets(options)))
+            pairs[key] = (options, capacity)
+            backgrounds.append(dict(id=key, dataset=bg["source"]["dataset"],
+                                    location=bg["source"]["location"], compatible_assets=len(options),
+                                    compatible_asset_ids=[a["id"] for a in options],
+                                    max_distinct_animals=capacity))
+        report[style] = dict(eligible_assets=len(assets), eligible_backgrounds=len(backgrounds),
+                             positive_compatible_backgrounds=sum(b["max_distinct_animals"] > 0 for b in backgrounds),
+                             backgrounds=backgrounds)
+    return pairs, {"positive_ready": any(capacity for _, capacity in pairs.values()), "by_style": report}
+
+
+def proposals(generator, budget, pairs=None):
+    cfg = generator.cfg
+    if pairs is None:
+        pairs, _ = compatibility(generator)
+    max_count = max((capacity for _, capacity in pairs.values()), default=0)
     rng = random.Random(cfg["seed"])
     categories = sorted({a["class"] for a in generator.assets.values()})
-    bgs = sorted(generator.backgrounds.values(), key=lambda bg: bg["id"])
-    styles = [style for style in cfg["layout"]["styles"] if any(bg["illumination"] == style for bg in bgs)]
-    by_style = {style: [a for a in generator.assets.values() if a["illumination"] == style] for style in styles}
     backgrounds, animals, locations, counts, classes, style_uses = (Counter() for _ in range(6))
     negative_bgs = set()
     layouts, failures = [], []
@@ -28,37 +60,35 @@ def proposals(generator, budget):
         negative = (n == 0 or int(n*cfg["negative_fraction"]) > int((n-1)*cfg["negative_fraction"]))
         if not cfg["negative_fraction"]:
             negative = False
-        choices = [(bg, by_style[bg["illumination"]]) for bg in bgs if bg["illumination"] in styles
-                   and (bg["id"] not in negative_bgs if negative else by_style[bg["illumination"]])]
         seed = rng.getrandbits(64)
-        if not choices:
-            failures.append(dict(id=ident, reason="No compatible distinct approved background", negative=negative))
+        if negative and not set(pairs) - negative_bgs:
+            failures.append(dict(id=ident, reason="No compatible distinct approved background", negative=True))
             continue
-        wanted_count = 0 if negative else min(range(1, cfg["layout"]["max_animals"]+1),
-                                               key=lambda count: (counts[count], count))
+        if not negative and not max_count:
+            failures.append(dict(id=ident, reason="No eligible positive asset/background pairing", negative=False))
+            continue
+        wanted_count = 0 if negative else min(range(1, max_count+1), key=lambda count: (counts[count], count))
         wanted_class = min(categories, key=lambda cat: (classes[cat], cat)) if categories else None
-        rng.shuffle(choices)
-        choices.sort(key=lambda entry: (int(len(entry[1]) < wanted_count),
-                     int(not negative and all(a["class"] != wanted_class for a in entry[1])),
-                     style_uses[entry[0]["illumination"]],
-                     locations[entry[0]["source"]["location"]], backgrounds[entry[0]["id"]]))
-        bg, options = choices[0]
-        if len(options) < wanted_count:
-            failures.append(dict(id=ident, reason="Insufficient compatible assets for requested count",
-                                 expected_count=wanted_count, negative=negative))
-            counts[wanted_count] += 1
-            continue
-        options = sorted(options, key=lambda a: a["id"])
-        rng.shuffle(options)
-        options.sort(key=lambda a: (a["class"] != wanted_class, classes[a["class"]], animals[a["id"]]))
-        chosen = options[:wanted_count]
-        try:
-            layout = generator.layout(categories=[a["class"] for a in chosen], background_id=bg["id"],
-                                      seed=seed, scene_id=ident, asset_ids=[a["id"] for a in chosen])
-        except Rejected as exc:
-            failures.append(dict(id=ident, reason=str(exc), expected_count=wanted_count, negative=negative))
-        else:
-            layouts.append(layout)
+        rejected_counts = []
+        for count in (range(wanted_count, 0, -1) if wanted_count else (0,)):
+            choices = [generator.backgrounds[key] for key, (_, cap) in sorted(pairs.items())
+                       if (key not in negative_bgs if negative else cap >= count)]
+            rng.shuffle(choices)
+            choices.sort(key=lambda bg: (
+                int(not negative and all(a["class"] != wanted_class for a in pairs[bg["id"]][0])),
+                style_uses[bg["illumination"]], locations[bg["source"]["location"]], backgrounds[bg["id"]]))
+            bg = choices[0]
+            options = list(pairs[bg["id"]][0])
+            rng.shuffle(options)
+            options.sort(key=lambda a: (a["class"] != wanted_class, classes[a["class"]], animals[a["id"]]))
+            chosen = list(distinct_assets(options))[:count]
+            try:
+                layout = generator.layout(categories=[a["class"] for a in chosen], background_id=bg["id"],
+                                          seed=seed, scene_id=ident, asset_ids=[a["id"] for a in chosen])
+            except Rejected as exc:
+                rejected_counts.append({"count": count, "background": bg["id"], "reason": str(exc)})
+                continue
+            layouts.append({**layout, "requested_count": wanted_count, "placement_retries": rejected_counts})
             if negative:
                 negative_bgs.add(bg["id"])
             for a in chosen:
@@ -67,6 +97,10 @@ def proposals(generator, budget):
             backgrounds[bg["id"]] += 1
             locations[bg["source"]["location"]] += 1
             style_uses[bg["illumination"]] += 1
+            break
+        else:
+            failures.append(dict(id=ident, reason=rejected_counts[-1]["reason"], requested_count=wanted_count,
+                                 placement_retries=rejected_counts, negative=negative))
         counts[wanted_count] += 1
     return layouts, failures
 

@@ -21,12 +21,12 @@ from ..review import ReviewPending, decisions
 from ..storage import (assert_file, checksum, digest, initialize_run, load_config, publish,
                        read_json, stage_input, stage_ready, write_json)
 from .assets import eligibility, lineage
-from .quality import assess, common_checks, comparison_sheets, distribution, proposals, screen
+from .quality import assess, common_checks, comparison_sheets, compatibility, distribution, proposals, screen
 from .render import SceneGenerator
 from .review import package, resolved_subset
 
 DEFAULT = "configs/scene_generation_cross_dataset_v2.yaml"
-STAGES = ("preflight", "reuse", "asset-quality", "layouts", "compose", "screen",
+STAGES = ("preflight", "reuse", "asset-quality", "compatibility", "layouts", "compose", "screen",
           "validate", "review-scenes", "compare", "export", "status", "pilot")
 
 
@@ -164,14 +164,31 @@ class Run:
                                              {a["id"]: a for a in self.items("asset-quality")})
         return self._generator
 
+    def compatibility(self):
+        def save(path):
+            pairs, report = compatibility(self.generator())
+            write_json(path / "report.json", report)
+            write_json(path / "pairs.json", {key: {"assets": [row["id"] for row in assets], "capacity": capacity}
+                                             for key, (assets, capacity) in pairs.items()})
+        self.output("compatibility", save, parents=("asset-quality",))
+
     def layouts(self):
+        self.compatibility()
+        readiness = read_json(self.root / "compatibility/report.json")
+        if not readiness["positive_ready"]:
+            raise ValueError(f"No eligible positive asset/background pairing. Inspect {self.root / 'asset-quality/report.json'} "
+                             f"and {self.root / 'compatibility/report.json'} for mask, style and geometry coverage.")
+        records = read_json(self.root / "compatibility/pairs.json")
+        generator = self.generator()
+        pairs = {key: ([generator.assets[asset] for asset in record["assets"]], record["capacity"])
+                 for key, record in records.items()}
         def save(path):
             budget = self.cfg[self.cfg["profile"]]["budget"]
-            rows, failures = proposals(self.generator(), budget)
+            rows, failures = proposals(generator, budget, pairs)
             write_json(path / "items.json", rows)
             write_json(path / "rejections.json", failures)
             log(stage="layouts", attempted=budget, feasible=len(rows))
-        self.output("layouts", save, parents=("asset-quality",))
+        self.output("layouts", save, parents=("compatibility",))
 
     def compose(self):
         layouts = self.items("layouts")
@@ -209,12 +226,22 @@ class Run:
         def save(path):
             target = self.cfg[self.cfg["profile"]]["target"]
             chosen, report = screen(self.generator(), scenes, self.work, self.source()[3], target)
+            layout_by_id = {row["id"]: row for row in self.items("layouts")}
+            for row in report:
+                layout = layout_by_id[row["id"]]
+                row.update(requested_count=layout["requested_count"], actual_count=layout["expected_count"],
+                           placement_retries=layout["placement_retries"])
             failed = [row for name in ("layouts", "compose")
                       for row in read_json(self.root / name / "rejections.json")]
             report.extend(dict(id=row["id"], status="automatically_excluded", measurements={}, flags=[],
-                               exclusion_reasons=[row["reason"]]) for row in failed)
+                               exclusion_reasons=[row["reason"]], requested_count=row.get("requested_count"),
+                               placement_retries=row.get("placement_retries", [])) for row in failed)
             totals = dict(attempted=len(report), generated=len(scenes), review_target=target,
                           review_candidates=len(chosen), shortfall=target-len(chosen),
+                          positive_review_candidates=sum(bool(scene["instances"]) for scene in chosen),
+                          negative_review_candidates=sum(not scene["instances"] for scene in chosen),
+                          reduced_count_renders=sum(row.get("requested_count", 0) > row.get("actual_count", 0)
+                                                    for row in report if "actual_count" in row),
                           statuses=dict(Counter(row["status"] for row in report)),
                           reasons=dict(Counter(reason for row in report for reason in row["exclusion_reasons"])),
                           review_distribution=distribution(chosen),
@@ -224,9 +251,13 @@ class Run:
             write_json(path / "report.json", {"aggregate": totals, "scenes": report})
             log(stage="screen", **totals)
         self.output("screen", save, parents=("compose",))
+        if not read_json(self.root / "screen/report.json")["aggregate"]["positive_review_candidates"]:
+            raise ValueError(f"No positives passed screening. Inspect {self.root / 'screen/report.json'}.")
 
     def validate(self):
         rows = self.items("screen")
+        if not any(scene["instances"] for scene in rows):
+            raise ValueError("Validation requires a positive screened scene")
         self.work_checks(rows)
         def save(path):
             for scene in rows:
@@ -311,6 +342,12 @@ class Run:
         with TemporaryDirectory(prefix=".scene-receipts-", dir=self.root) as directory:
             tmp = Path(directory)
             approved, counts = resolved_subset(self.root / "review-candidates", review_file, tmp)
+            chosen = [scene for scene in rows if scene["id"] in approved]
+            if len(chosen) != len(approved):
+                raise ValueError("Resolved approvals reference nonvalidated scenes")
+            if not any(scene["instances"] for scene in chosen):
+                raise ReviewPending("Experiment E requires at least one human-approved positive scene")
+            self.work_checks(chosen)
             source = self.cfg["source_run"]
             for kind in ("masks", "backgrounds", "scenes"):
                 original = (tmp if kind == "scenes" else source) / f"review-{kind}" / "items.json"
@@ -328,10 +365,6 @@ class Run:
             receipt = self.root / f"review-{kind}"
             binding[f"review-{kind}"] = stage_input(receipt)
             _, binding[f"{kind}_approval_sha256"] = decisions(receipt, self.root / "approvals" / f"{kind}.csv", kind)
-        chosen = [scene for scene in rows if scene["id"] in approved]
-        if len(chosen) != len(approved):
-            raise ValueError("Resolved approvals reference nonvalidated scenes")
-        self.work_checks(chosen)
         neg = sum(not scene["instances"] for scene in chosen)
         quota = self.cfg["screening"]["detector_quota"]
         report = {**counts, **distribution(chosen), "negative_count": neg, "negative_fraction": neg/len(chosen),
@@ -368,7 +401,7 @@ class Run:
         exported = summary("export")
         if comparison:
             comparison["v2"]["approved"] = exported["accepted"] if exported else None
-        log(stage="status", output=self.root, assets=summary("asset-quality"),
+        log(stage="status", output=self.root, assets=summary("asset-quality"), compatibility=summary("compatibility"),
             screening=screen_report["aggregate"] if screen_report else None,
             comparison=comparison, export=exported)
 

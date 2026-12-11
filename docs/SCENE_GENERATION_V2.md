@@ -21,6 +21,8 @@ Smoke writes to `results/scene_generation/pilot_cross_v2_smoke/`. The full pilot
 
 Run any stage individually with the same configuration and output. The sequence is `preflight reuse asset-quality layouts compose screen validate review-scenes compare status`. The `pilot` alias runs that sequence. `export` is an explicit later stage. Repeat a command to resume after interruption. Published stages check their artifacts and producers. The compose stage also reuses verified per-scene results. Use a separate `--output PATH` when you change the configuration, code, or input approvals.
 
+For an earlier pilot with the faulty mask-hole reports, preserve its directory and run the correction with `--output results/scene_generation/pilot_cross_v2_holes_fixed`. Use the same output for later review and export. Before rendering, `layouts` publishes `compatibility/report.json`, with eligible masks and backgrounds per style and counts of distinct compatible sources per background. If no positive pairing is possible, the run stops with both the asset-quality and compatibility reports available. If placement succeeds only at a lower count, requested and actual counts are both recorded. Screening records the positive and negative counts and any review shortfall.
+
 ## Review and export
 
 ```bash
@@ -34,7 +36,7 @@ Download `$OUT/review-candidates.zip`, extract it locally, and open `review-cand
 python -m src.scene_generation.v2 export status
 ```
 
-The exporter uses explicitly confirmed accepts. Pending or omitted scenes stay pending in the report. V2 snapshots resolved decisions and the unchanged V1 mask and background approval records in the existing detector receipt format. Export publishes one immutable approved subset per output version.
+The exporter uses explicitly confirmed accepts and requires at least one positive scene for experiment E. Pending or omitted scenes stay pending in the report. V2 snapshots resolved decisions and the unchanged V1 mask and background approval records in the existing detector receipt format. Export publishes one immutable approved subset per output version.
 
 | Path under `$OUT` | Contents |
 | --- | --- |
