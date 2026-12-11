@@ -42,7 +42,10 @@ def compatibility(generator):
         report[style] = dict(eligible_assets=len(assets), eligible_backgrounds=len(backgrounds),
                              positive_compatible_backgrounds=sum(b["max_distinct_animals"] > 0 for b in backgrounds),
                              backgrounds=backgrounds)
-    return pairs, {"positive_ready": any(capacity for _, capacity in pairs.values()), "by_style": report}
+    available = {asset["class"] for options, _ in pairs.values() for asset in options}
+    return pairs, {"positive_ready": any(capacity for _, capacity in pairs.values()), "by_style": report,
+                   "missing_compatible_classes": sorted(
+                       set(cfg["datasets"][cfg["animal_dataset"]]["classes"].values()) - available)}
 
 
 def proposals(generator, budget, pairs=None):
@@ -168,8 +171,9 @@ def assess(scene, directory, generator):
     for obj, item, patch, mask, shown in zip(objs, scene["instances"], patches, full, visible):
         source = generator.assets[obj["asset_id"]]
         if (item["asset_id"], item["source"], item["asset_approval"], item["category_id"],
-                item["placement"], item["class"]) != (source["id"], source["source"], source["approval"],
-                                                       obj["category_id"], patch[4], source["class"]):
+                item["placement"], item["class"], item["anatomy_review"]) != (
+                source["id"], source["source"], source["approval"], obj["category_id"], patch[4],
+                source["class"], source["anatomy_review"]):
             raise Rejected("Instance provenance differs")
         if (not np.array_equal(mask, load_mask(directory / item["full_mask"], scene["size"]))
                 or not np.array_equal(shown, load_mask(directory / item["mask"], scene["size"]))):

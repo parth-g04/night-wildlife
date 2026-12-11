@@ -85,6 +85,24 @@ def test_irregular_animal_silhouette_distinguishes_exterior_from_holes(tmp_path)
     assert not with_opening[48, 65]
 
 
+def test_hole_free_cutoff_still_fails_asset_quality(tmp_path):
+    mask = np.zeros((52, 62), bool)
+    mask[:33, :] = True
+    mask[33:, 14:26] = True
+    mask[33:, 41:52] = True
+    rgb = np.random.default_rng(42).integers(30, 170, (52, 62, 3), dtype=np.uint8)
+    picture = Image.fromarray(rgb)
+    picture.putalpha(Image.fromarray(mask.astype(np.uint8) * 255))
+    picture.save(tmp_path / "asset.png")
+    save_mask(tmp_path / "mask.png", mask)
+    asset = dict(id="cut", source={"image_id": "fixture"}, species=None, **{"class": "elephant"},
+                 illumination="ir", approval={}, size=[62, 52], crop_box=[10, 10, 72, 62],
+                 original_size=[100, 100], rgba="asset.png", mask="mask.png")
+    result = measure(asset, tmp_path, settings(DEFAULT, "pilot")["asset_quality"])
+    assert result["measurements"]["holes"] == 0
+    assert "large_straight_cutoff" in result["reasons"] and not result["eligible"]
+
+
 def test_mask_diagnostic_separates_seed_write_resize_and_connectivity():
     mask = np.zeros((256, 256), dtype=bool)
     mask[30:226, 30:226] = True
@@ -145,7 +163,18 @@ def reviewed_v2(pilot, tmp_path):
     config["screening"].update(near_duplicate_distance=0, near_duplicate_mae=0)
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     args = ["--config", str(path)]
+    assert main([*args, "pilot"]) == 3
+    assert not (output / "layouts").exists()
+    template = storage.read_json(output / "review-assets/items.json")
+    decisions = output / "asset-decisions.csv"
+    storage.write_csv(decisions, [{**template[0], "decision": "accept", "reviewer": "Fixture"}], FIELDS)
+    assert main([*args, "layouts"]) == 1
+    withheld = next(row["id"] for row in storage.read_json(output / "asset-quality/items.json")
+                    if row["eligible"] and row["illumination"] == "rgb")
+    storage.write_csv(decisions, [{**row, "decision": "reject" if row["id"] == withheld else "accept",
+                                   "reviewer": "Fixture", "confirmed": "yes"} for row in template], FIELDS)
     assert main([*args, "pilot"]) == 0
+    assert withheld not in load_generator(path).assets
     return path, output, old, args, sources
 
 
@@ -158,6 +187,7 @@ def test_scene_geometry_determinism_negative_and_budget(reviewed_v2, monkeypatch
     a, b = engine.generate(**data), engine.generate(**data)
     assert a["layout"] == b["layout"] and a["image"].tobytes() == b["image"].tobytes()
     obj = a["scene"]["instances"][0]
+    assert obj["anatomy_review"]["reviewer"] == "Fixture"
     cx, cy = obj["placement"]["contact_px"]
     assert (cx, cy) == (round((a["image"].width-1)*.50), round((a["image"].height-1)*.73))
     assert obj["bbox"] == a["coco"][0]["bbox"]

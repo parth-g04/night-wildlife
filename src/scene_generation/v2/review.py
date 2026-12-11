@@ -79,7 +79,7 @@ view();
         encoding="utf-8")
 
 
-def resolved_subset(bundle_dir, approval_file, output):
+def resolved_subset(bundle_dir, approval_file, output, *, kind="scenes", require_accept=True):
     """Reuse V1's strict decisions parser on just the explicitly resolved rows."""
     if not approval_file.is_file():
         raise ReviewPending(f"Return the reviewed decisions CSV to {approval_file}")
@@ -95,15 +95,15 @@ def resolved_subset(bundle_dir, approval_file, output):
             selected.append(row)
     if checksum(approval_file) != before:
         raise ValueError("Approval CSV changed while reading")
-    if not selected:
+    if not selected and require_accept:
         raise ReviewPending("Resolve at least one scene decision before exporting")
-    receipt = output / "review-scenes"
+    receipt = output / f"review-{kind}"
     receipt.mkdir()
     write_json(receipt / "items.json", [available[row["id"]] for row in selected])
-    csv = output / "scenes.csv"
+    csv = output / f"{kind}.csv"
     write_csv(csv, selected, FIELDS)
-    approvals, _ = decisions(receipt, csv, "scenes")
-    if not approvals:
+    approvals, _ = decisions(receipt, csv, kind)
+    if not approvals and require_accept:
         raise ReviewPending("At least one explicit confirmed acceptance is required")
     return approvals, dict(accepted=len(approvals), rejected=len(selected)-len(approvals),
                            pending=len(available)-len(selected), source_decisions_sha256=before)

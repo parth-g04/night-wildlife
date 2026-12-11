@@ -199,7 +199,7 @@ def eligibility(cfg, animals):
     styles = {style: dict(Counter(row["category"] for row in rows
                                  if row["eligible"] and row["illumination"] == style))
               for style in cfg["layout"]["styles"]}
-    return rows, {"eligible_by_class": dict(counts), "missing_classes": sorted(
+    return rows, {"screening_only": True, "eligible_by_class": dict(counts), "missing_classes": sorted(
         set(cfg["datasets"][cfg["animal_dataset"]]["classes"].values()) - counts.keys()),
         "approved_input_count": len(rows), "eligible_count": sum(counts.values()),
         "eligible_by_style_and_class": styles,

@@ -283,6 +283,7 @@ class SceneGenerator:
                 "class": animal["class"]}, bbox=xywh(box), visible_area=int(shown.sum()),
                 original_area=int(mask.sum()), mask=f"visible_{i}.png", full_mask=f"full_{i}.png",
                 source=animal["source"], asset_approval=animal["approval"], placement=metrics,
+                anatomy_review=animal["anatomy_review"],
                 asset_warnings=self.measurements[animal["id"]]["warnings"],
                 appearance={**applied, "edge_radius": radius, "shadow_strength": shadow}))
         scene = dict(id=layout["id"], method="controlled_mask_based_copy_paste", version=2,

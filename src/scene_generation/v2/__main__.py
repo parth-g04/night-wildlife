@@ -17,7 +17,7 @@ import yaml
 from ...common import resolve_repo_path
 from ..composition import Rejected
 from ..exporters import export_scenes
-from ..review import ReviewPending, decisions
+from ..review import CHECKS, ReviewPending, bundle, decisions
 from ..storage import (assert_file, checksum, digest, initialize_run, load_config, publish,
                        read_json, stage_input, stage_ready, write_json)
 from .assets import eligibility, lineage
@@ -26,7 +26,7 @@ from .render import SceneGenerator
 from .review import package, resolved_subset
 
 DEFAULT = "configs/scene_generation_cross_dataset_v2.yaml"
-STAGES = ("preflight", "reuse", "asset-quality", "compatibility", "layouts", "compose", "screen",
+STAGES = ("preflight", "reuse", "asset-quality", "review-assets", "usable-assets", "compatibility", "layouts", "compose", "screen",
           "validate", "review-scenes", "compare", "export", "status", "pilot")
 
 
@@ -116,6 +116,8 @@ class Run:
                     raise ValueError(f"Stale stage dependency: {name}: {parent}")
                 if parent == "source" and self.source()[0] != value:
                     raise ValueError("V1 inputs changed since reuse")
+                if parent == "asset_review_sha256":
+                    assert_file(self.root / "asset-decisions.csv", value)
             self.verified[name] = digest([marker["signature"], {
                 key: value for key, value in marker["files"].items() if key != "runtime.json"}])
         return self.verified[name]
@@ -157,10 +159,69 @@ class Run:
             log(stage="asset-quality", **report)
         self.output("asset-quality", save, parents=("reuse",))
 
+    def review_assets(self):
+        assets = {row["id"]: row for row in self.items("reuse")["animals"]}
+        screened = self.items("asset-quality")
+        source = self.cfg["source_run"]
+        cards = []
+        for row in screened:
+            if not row["eligible"]:
+                continue
+            asset = assets[row["id"]]
+            original = source / "mask-work" / asset["folder"]
+            files = [original / asset["source_preview"], source / "assets" / asset["rgba"],
+                     original / asset["overlay"]]
+            cards.append(dict(id=row["id"], record=row, files=files,
+                              bound=[*files, source / "assets" / asset["mask"]],
+                              description=f"{row['category']} | {row['illumination']} | "
+                              f"{', '.join(row['warnings']) or 'No measured warnings'}"))
+        def save(path):
+            cutouts = path / "cutouts"
+            cutouts.mkdir()
+            for card in cards:
+                with Image.open(card["files"][1]) as picture:
+                    rgba = picture.convert("RGBA")
+                    matte = Image.new("RGB", rgba.size, (112, 120, 126))
+                    matte.paste(rgba, mask=rgba.getchannel("A"))
+                preview = cutouts / f"{card['id']}.png"
+                matte.save(preview)
+                card["files"][1] = preview
+                card["bound"].append(preview)
+            bundle("masks", cards, path, self.cfg["review"])
+            html = path / "index.html"
+            html.write_text(html.read_text(encoding="utf-8").replace(
+                CHECKS["masks"], "Compare the source and cutout. Confirm the category and that the full visible "
+                "animal and plausible ground support are present. Reject cropped bodies, missing anatomy, "
+                "and cases you cannot verify. Check Confirm all checks only after this inspection."),
+                encoding="utf-8")
+        self.output("review-assets", save, parents=("asset-quality",))
+
+    def usable_assets(self):
+        candidates = self.items("review-assets")
+        reviewed, counts = {}, {"accepted": 0, "pending": len(candidates), "rejected": 0}
+        inputs = {}
+        if candidates:
+            with TemporaryDirectory(dir=self.root) as directory:
+                reviewed, counts = resolved_subset(self.root / "review-assets", self.root / "asset-decisions.csv",
+                                                    Path(directory), kind="masks", require_accept=False)
+            if not reviewed and counts["pending"]:
+                raise ReviewPending("No confirmed usable cutouts yet. Finish reviewing any promising candidates.")
+            inputs["asset_review_sha256"] = counts["source_decisions_sha256"]
+        real = {row["id"]: row for row in self.items("asset-quality")}
+        by_class = Counter(real[key]["category"] for key in reviewed)
+        missing = sorted(set(self.cfg["datasets"][self.cfg["animal_dataset"]]["classes"].values()) - by_class.keys())
+        def save(path):
+            write_json(path / "items.json", reviewed)
+            write_json(path / "report.json", {**counts, "usable_by_class": dict(by_class), "missing_classes": missing})
+        self.output("usable-assets", save, parents=("review-assets",), inputs=inputs)
+
     def generator(self):
         if self._generator is None:
             data = self.items("reuse")
-            self._generator = SceneGenerator(self.cfg, data["animals"], data["backgrounds"],
+            accepted = self.items("usable-assets")
+            animals = [{**row, "anatomy_review": accepted[row["id"]]}
+                       for row in data["animals"] if row["id"] in accepted]
+            self._generator = SceneGenerator(self.cfg, animals, data["backgrounds"],
                                              {a["id"]: a for a in self.items("asset-quality")})
         return self._generator
 
@@ -170,14 +231,17 @@ class Run:
             write_json(path / "report.json", report)
             write_json(path / "pairs.json", {key: {"assets": [row["id"] for row in assets], "capacity": capacity}
                                              for key, (assets, capacity) in pairs.items()})
-        self.output("compatibility", save, parents=("asset-quality",))
+        self.output("compatibility", save, parents=("usable-assets",))
 
     def layouts(self):
+        self.review_assets()
+        self.usable_assets()
         self.compatibility()
         readiness = read_json(self.root / "compatibility/report.json")
         if not readiness["positive_ready"]:
             raise ValueError(f"No eligible positive asset/background pairing. Inspect {self.root / 'asset-quality/report.json'} "
-                             f"and {self.root / 'compatibility/report.json'} for mask, style and geometry coverage.")
+                             f"and {self.root / 'usable-assets/report.json'} and "
+                             f"{self.root / 'compatibility/report.json'} for coverage.")
         records = read_json(self.root / "compatibility/pairs.json")
         generator = self.generator()
         pairs = {key: ([generator.assets[asset] for asset in record["assets"]], record["capacity"])
@@ -401,7 +465,8 @@ class Run:
         exported = summary("export")
         if comparison:
             comparison["v2"]["approved"] = exported["accepted"] if exported else None
-        log(stage="status", output=self.root, assets=summary("asset-quality"), compatibility=summary("compatibility"),
+        log(stage="status", output=self.root, assets=summary("asset-quality"), usable_assets=summary("usable-assets"),
+            compatibility=summary("compatibility"),
             screening=screen_report["aggregate"] if screen_report else None,
             comparison=comparison, export=exported)
 
