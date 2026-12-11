@@ -7,6 +7,7 @@ from PIL import Image
 import pytest
 import yaml
 
+from scripts.diagnose_scene_mask_holes import diagnose, main as diagnose_masks
 from src.detector_experiments.registry import approved_scenes, source_lookup
 from src.gan_geometry import read_boxes
 from src.scene_generation import storage
@@ -82,6 +83,27 @@ def test_irregular_animal_silhouette_distinguishes_exterior_from_holes(tmp_path)
     disconnected = animal | ((y < 8) & (x < 12))
     assert mask_defects(disconnected)[0] > 0
     assert not with_opening[48, 65]
+
+
+def test_mask_diagnostic_separates_seed_write_resize_and_connectivity():
+    mask = np.zeros((256, 256), dtype=bool)
+    mask[30:226, 30:226] = True
+    mask[70:186, 70:186] = False
+    mask[30:70, 100] = False
+    report = diagnose(mask)
+    assert report["reference_agrees"]
+    assert report["reference_native_4_hole_pixels"] == 0
+    assert report["reference_thumbnail_4_hole_pixels"] == 58 * 58
+    if report["legacy_seed_error"]:
+        assert report["legacy_readonly"] and report["legacy_marked_exterior_pixels"] == 0
+        assert report["legacy_remaining_zero_pixels"] > report["writable_thumbnail_hole_pixels"]
+    else:
+        assert report["legacy_remaining_zero_pixels"] == report["writable_thumbnail_hole_pixels"]
+    diagonal = np.ones((5, 5), dtype=bool)
+    diagonal[0, 0] = diagonal[1, 1] = diagonal[2, 2] = False
+    report = diagnose(diagonal)
+    assert report["reference_native_4_hole_pixels"] == 2
+    assert report["reference_native_8_hole_pixels"] == 0
 
 
 def test_local_ir_and_rgb_harmonization():
@@ -177,7 +199,7 @@ def test_scene_geometry_determinism_negative_and_budget(reviewed_v2, monkeypatch
     assert any(row["requested_count"] > row["expected_count"] == 1 for row in fallback)
 
 
-def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
+def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2, capsys):
     path, root, old, args, checks = reviewed_v2
     assert main([*args, "export"]) == 3
     reviewed = storage.read_json(root / "validate/items.json")
@@ -239,6 +261,10 @@ def test_partial_review_export_provenance_leakage_and_resume(reviewed_v2):
     assert "annotation_mismatch" in reasons
     assert list((root / "compare").glob("comparison_*.jpg"))
     assert storage.read_json(root / "compare/report.json")["v1"]["generated"] == 8
+    capsys.readouterr()
+    assert diagnose_masks(["--config", str(path)]) == 0
+    diagnostic = json.loads(capsys.readouterr().out)
+    assert diagnostic["assets"] > 0 and diagnostic["summary"]["reference_disagreements"] == 0
     assert {p: storage.checksum(p) for p in old.rglob("*") if p.is_file()} == checks
     marker = labels / "_complete.json"
     before = marker.stat().st_mtime_ns

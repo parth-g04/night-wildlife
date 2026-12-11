@@ -85,4 +85,16 @@ The returned PIL images can be saved to PNG buffers, and the annotations can be 
 
 ## Measurement limitations
 
+The production V1 run remains the fallback scene library. Its completed layout, compose, validation and review stages are read-only inputs to V2 workflows. The 100 V1 layouts include 8 negatives and 92 positives. Use existing recorded V1 scene approvals for detector export, or complete the V1 scene review if approvals are still pending.
+
+To compare the 30 approved masks with the failed V2 report on DGX, run:
+
+```bash
+OLD=results/scene_generation/pilot_cross_v2
+python scripts/diagnose_scene_mask_holes.py --prior "$OLD/asset-quality/items.json" \
+  > results/scene_generation/v2-mask-hole-diagnostics.json
+```
+
+The diagnostic verifies the V1 source library and writes JSON to stdout. It reports the exact legacy operation, a writable thumbnail control, an independent four-connected exterior traversal at both resolutions, and an eight-connected native sensitivity check. It records each asset's prior value and both implementations' current values. The four-connected native result is the production policy. The eight-connected result helps identify diagonal openings, and the resolution comparison helps identify narrow channels that a thumbnail can close. The diagnostic preserves the existing thresholds and files.
+
 The asset filter measures cut edges, connected components, holes, sharpness, mask fill, and bottom support. Anatomical completeness and boundary contamination remain advisory, especially for elephants. Placement uses the approved ground rectangle, mask support and a local ground-edge check; this is approximate perspective and does not infer metric depth or detailed vegetation. IR-like output is a grayscale appearance simulation. V1 and V2 use the same stored-image ground, truncation, overlap and illumination measurements where applicable. These checks measure configured heuristics. Photorealism and detection accuracy require independent review and evaluation.
