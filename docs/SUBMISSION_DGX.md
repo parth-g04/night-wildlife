@@ -23,7 +23,23 @@ python -m src.submission_detectors run --config "$D_CFG" prepare
 python -m src.submission_detectors run --config "$D_CFG" --device cuda:0 train
 ```
 
-Training is followed by standalone validation for each completed architecture before the next model is launched. If a job is interrupted, repeat `run --config "$D_CFG" --device cuda:0 --resume train` with the same config and device. If all training publications already exist and validation alone is pending, use `run --config "$D_CFG" --device cuda:0 validation`. Keep the plan and YAML beside the versioned output. Change `BASE_ROOT` and `BASE_CFG` only if the original pilot was published from a different exact source.
+Training is followed by standalone validation for each completed architecture before the next model is launched. Each GPU stage runs in a separate process so its CUDA context can be released at exit. Training, standalone validation, and CUDA final evaluation retry only the runner’s busy-GPU or incomplete-telemetry denial. This covers both training to validation and validation to the next model’s training. A listed compute process still blocks admission at zero utilization. The default interval is 10 seconds and the retry window is 120 seconds from the first denial. Each retry invokes the existing GPU guard. The deadline prevents new retries once it expires. A check already in progress can finish. The optional cooldown before each pending GPU stage defaults to zero.
+
+```bash
+python -m src.submission_detectors run --config "$D_CFG" --device cuda:0 \
+  --gpu-cooldown 10 --gpu-retry-interval 10 --gpu-max-wait 120 train
+```
+
+Training writes `logs/submission-training-*/attempts.jsonl` and evaluation writes `logs/submission-evaluation-*/attempts.jsonl` under the versioned run. Each entry identifies the stage and links to that attempt’s `event.json` and `resources.json` when available. Set `--gpu-max-wait 0` for a single admission attempt. When the window expires, inspect those diagnostics and wait for the GPU to clear. Completed publications are retained. Other training and evaluation failures stop immediately.
+
+To continue the sequence, rerun with the same config and device. `--resume train` skips completed training and validation publications, retries pending validation, and resumes interrupted training where needed. `validation` evaluates completed checkpoints that lack standalone results and skips models with no completed training publication.
+
+```bash
+python -m src.submission_detectors run --config "$D_CFG" --device cuda:0 --resume train
+python -m src.submission_detectors run --config "$D_CFG" --device cuda:0 validation
+```
+
+Keep the plan and YAML beside the versioned output. Change `BASE_ROOT` and `BASE_CFG` only if the original pilot was published from a different exact source.
 
 ## Experiment E and remaining approved augmentation
 

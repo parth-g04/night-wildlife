@@ -4,14 +4,20 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 import json
+from math import isfinite
+import multiprocessing
 import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from time import monotonic, sleep
 
 import yaml
 
 from .common import ROOT, resolve_repo_path
 from .demo_artifacts import published_document, read_detector_run, read_evaluation
-from .detector_experiments.__main__ import Runner, main as detector_main
+from .detector_experiments.__main__ import Runner
 from .detector_experiments.adapters import dependencies, infer, load_prediction_model
 from .detector_experiments.metrics import evaluator
 from .detector_experiments.registry import verify_scene_stage
@@ -22,6 +28,8 @@ MODELS = ("yolov8m", "fasterrcnn_r50_fpn")
 ARMS = ("A", "B", "C_V1", "D", "E", "E_REPLACE", "F", "G", "H", "C_V2", "I")
 EVAL_KEYS = ("score_floor", "match_iou", "nms_iou", "max_detections")
 SPLITS = ("train", "val", "test")
+GPU_ADMISSION_DENIAL = ("RuntimeError: GPU appears busy or telemetry is incomplete. "
+                        "Inspect resource logs and explicitly pass --allow-busy-gpu.")
 
 
 def publication(path, name):
@@ -183,8 +191,115 @@ def configure(args):
 
 
 def require_success(arguments):
-    if detector_main(arguments) != 0:
+    result = subprocess.run([sys.executable, "-m", "src.detector_experiments", *arguments], check=False)
+    if result.returncode:
         raise RuntimeError(f"Detector stage failed: {arguments[-1]}")
+
+
+def gpu_stage_worker(runner_type, options, stage, receipt):
+    runner = runner_type(options)
+    code = runner.execute(stage)
+    write_json(receipt, {"exit_code": code, "event_dir": str(runner.event_dir)})
+
+
+def gpu_stage_attempt(runner, stage, receipt):
+    # A completed process releases its CUDA context before the next guarded stage.
+    options = argparse.Namespace(**{**vars(runner.args), "stages": [stage]})
+    process = multiprocessing.get_context("spawn").Process(
+        target=gpu_stage_worker, args=(type(runner), options, stage, receipt))
+    process.start()
+    try:
+        process.join()
+        if process.exitcode or not receipt.is_file():
+            raise RuntimeError(f"Detector {stage} worker exited without a result ({process.exitcode})")
+        result = read_json(receipt)
+    except KeyboardInterrupt:
+        process.join()
+        raise
+    finally:
+        process.close()
+    return result["exit_code"], Path(result["event_dir"])
+
+
+def run_with_admission_retry(runner, stage, *, cooldown, interval, max_wait):
+    """Retry only the runner's busy-GPU or incomplete-telemetry admission failure."""
+    logs = runner.root / "logs"
+    logs.mkdir(exist_ok=True)
+    label = {"train": "training", "evaluate": "evaluation"}[stage]
+    trace = Path(tempfile.mkdtemp(prefix=f"submission-{label}-", dir=logs)) / "attempts.jsonl"
+
+    def record(status, **details):
+        row = dict(status=status, stage=stage, model=str(runner.model_root), **details)
+        with trace.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        print(json.dumps({"event": "submission_gpu_stage", "trace": str(trace), **row}), flush=True)
+
+    if cooldown:
+        record("cooldown", seconds=cooldown)
+        sleep(cooldown)
+    deadline = None
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            code, event_dir = gpu_stage_attempt(runner, stage, trace.parent / f"attempt-{attempt}.json")
+        except (OSError, RuntimeError) as exc:
+            record("failed", attempt=attempt, error=str(exc))
+            raise RuntimeError(f"Detector {label} failed: {exc}. See {trace}") from exc
+        event_path = event_dir / "event.json"
+        event = read_json(event_path)
+        resource_path = event_dir / "resources.json"
+        has_resources = resource_path.is_file() and str(resource_path) in event["outputs"]
+        denied = code == 1 and has_resources and event.get("error") == GPU_ADMISSION_DENIAL
+        record("admission_denied" if denied else "complete" if code == 0 else "failed",
+               attempt=attempt, exit_code=code, error=event.get("error"), stage_event=str(event_path),
+               resources=str(resource_path) if has_resources else None)
+        if code == 0:
+            return
+        if not denied:
+            raise RuntimeError(f"Detector {label} failed: {event.get('error') or code}. See {trace}")
+        if deadline is None:
+            deadline = monotonic() + max_wait
+        remaining = deadline - monotonic()
+        if remaining > 0:
+            delay = min(interval, remaining)
+            record("retry_wait", after_attempt=attempt, seconds=delay, max_wait_seconds=max_wait)
+            sleep(delay)
+            if monotonic() < deadline:
+                continue
+        record("admission_deadline", attempts=attempt, max_wait_seconds=max_wait)
+        raise RuntimeError(f"GPU admission did not clear within {max_wait:g} seconds for detector {label}. "
+                           f"Completed publications are retained. See {trace}")
+
+
+def run_gpu_stage(args, runner, stage):
+    run_with_admission_retry(runner, stage, cooldown=args.gpu_cooldown, interval=args.gpu_retry_interval,
+                             max_wait=args.gpu_max_wait)
+
+
+def execute_model(args, plan, config, arm, model):
+    root = Path(plan["output"])
+    options = argparse.Namespace(config=str(config), output=str(root), dataset=plan["dataset"], experiment=arm,
+                                 profile="pilot", seed=plan["seed"], detector=model, device=args.device,
+                                 scratch=False, stages=["evaluate"], allow_busy_gpu=False,
+                                 approve_full=False, resume=args.resume,
+                                 final_test=False, stress=False, cross_map=None)
+    runner = Runner(options)
+    trained = (runner.training / "_complete.json").is_file()
+    evaluation = runner.model_root / "evaluate_validation"
+    if (evaluation / "_complete.json").is_file():
+        runner.verify(runner.prepared)
+        runner.verify(runner.training)
+        runner.verify(evaluation)
+        read_evaluation(read_detector_run(root, runner.model_root), evaluation)
+        print(f"Reusing published standalone validation: {evaluation}", flush=True)
+        return
+    if not trained and args.stage == "validation":
+        print(f"Standalone validation pending training: {runner.model_root}", flush=True)
+        return
+    if not trained:
+        run_gpu_stage(args, runner, "train")
+    run_gpu_stage(args, runner, "evaluate")
 
 
 @contextmanager
@@ -257,10 +372,7 @@ def execute_plan(args):
     # Run one model at a time. The existing runner checks GPU admission on every launch.
     for arm in plan["arms"]:
         for model in plan["models"]:
-            arguments = [*common, "--experiment", arm, "--detector", model]
-            if args.stage == "train":
-                require_success([*arguments, *(["--resume"] if args.resume else []), "train"])
-            require_success([*arguments, "evaluate"])
+            execute_model(args, plan, config, arm, model)
 
 
 def inventory_digest(rows, split):
@@ -371,8 +483,20 @@ def evaluate_frozen(args):
     options = argparse.Namespace(config=args.config, output=str(root), dataset=run.dataset, experiment=run.experiment,
                                  detector=run.detector, seed=run.seed, profile=run.profile, device=frozen["device"],
                                  scratch=False, stages=["evaluate"], allow_busy_gpu=False)
-    if FrozenRunner(options).execute("evaluate"):
+    runner = FrozenRunner(options)
+    if options.device.startswith("cuda"):
+        run_gpu_stage(args, runner, "evaluate")
+    elif runner.execute("evaluate"):
         raise RuntimeError("Frozen test evaluation failed. Inspect the run's event log.")
+
+
+def add_admission_options(command):
+    command.add_argument("--gpu-cooldown", type=float, default=0, metavar="SECONDS",
+                         help="Wait before each pending GPU stage (default 0)")
+    command.add_argument("--gpu-retry-interval", type=float, default=10, metavar="SECONDS",
+                         help="Interval after a transient GPU admission failure (default 10)")
+    command.add_argument("--gpu-max-wait", type=float, default=120, metavar="SECONDS",
+                         help="Retry window after the first admission denial; 0 disables retries (default 120)")
 
 
 def main(argv=None):
@@ -396,6 +520,7 @@ def main(argv=None):
     run.add_argument("--config", required=True)
     run.add_argument("--device", default="cuda:0")
     run.add_argument("--resume", action="store_true")
+    add_admission_options(run)
     run.add_argument("stage", choices=("prepare", "train", "validation"))
     inspect = commands.add_parser("inspect-scenes")
     inspect.add_argument("--export", required=True)
@@ -407,7 +532,13 @@ def main(argv=None):
         select.add_argument("--run", required=True)
         if name == "freeze":
             select.add_argument("--criterion", required=True)
+        else:
+            add_admission_options(select)
     args = parser.parse_args(argv)
+    if args.command in {"run", "evaluate-frozen"} and (
+            not all(map(isfinite, (args.gpu_cooldown, args.gpu_retry_interval, args.gpu_max_wait)))
+            or min(args.gpu_cooldown, args.gpu_max_wait) < 0 or args.gpu_retry_interval <= 0):
+        parser.error("GPU cooldown and maximum wait must be finite and nonnegative, and retry interval must be positive")
     os.environ.setdefault("WANDB_MODE", "disabled")
     try:
         if args.command == "plan":
