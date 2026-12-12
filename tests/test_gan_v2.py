@@ -253,6 +253,19 @@ class FixtureTests(unittest.TestCase):
                 patch.object(Path, "symlink_to", link_as_copy):
             result = infer(self.cfg, rows, 64, checkpoint, out)
             self.assertEqual(len(result), 2)
+            source = pool[("train_day", "day.jpg")]
+            training = self.paths["results"] / "train-inference"
+            records = infer(self.cfg, list(source_rows(self.cfg, [source], 64, {})), 64, checkpoint, training)
+        record, = records
+        decisions = [dict(row, reviewer="fixture", decision="accept") for row in csv.DictReader(
+                     (training / "preservation_review_template.csv").read_text().splitlines())]
+        self.assertEqual(decisions[0]["review_token"], record["review_token"])
+        decision_file = training / "decision.csv"
+        write_csv(decision_file, decisions, tuple(decisions[0]))
+        source.label.write_text("0 .5 .45 .1 .08\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Reviewed input or label has changed"):
+            make_synthetic_dataset(self.legacy_cfg, "v2_fixture", training / "fake", training / "manifest.json",
+                                   decision_file, partial=True)
         generated, real = select_evaluation(self.cfg, "ir", out, 2, pool)
         self.assertEqual({row["split"] for row in generated}, {"val_day"})
         self.assertEqual({row["split"] for row in real}, {"val_night"})

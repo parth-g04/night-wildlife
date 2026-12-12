@@ -5,13 +5,14 @@ from io import BytesIO
 import json
 from pathlib import Path
 import random
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Lock
 from time import perf_counter
 
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
-from .demo_artifacts import stamp
+from .demo_artifacts import read_gan_v2_release, stamp
 from .detector_experiments.adapters import infer, load_prediction_model
 from .gan_inference import NightTranslator
 from .scene_generation.composition import Rejected, coco_rle, yolo_row
@@ -55,12 +56,25 @@ def cpu_threads():
     return min(torch.get_num_threads(), 4)
 
 
-def translator(paths):
+def translator(paths, release=None):
     import torch
 
+    torch.set_num_threads(cpu_threads())
+    if release is not None:
+        record = read_gan_v2_release(release)
+        commit = subprocess.run(["git", "-C", str(paths.cyclegan), "rev-parse", "HEAD"], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        if commit != record["commit"]:
+            raise ValueError("Pinned CycleGAN checkout differs from the V2 training receipt")
+        assert_file(record["checkpoint"], record["sha256"])
+        model = NightTranslator(checkpoint=record["checkpoint"], upstream=paths.cyclegan, device="cpu",
+                                version="v2", size=record["size"])
+        if model.metadata["sha256"] != record["sha256"]:
+            raise ValueError("V2 checkpoint changed while loading")
+        model.metadata.update(style=record["style"], publication=str(release))
+        return model
     if paths.gan_checkpoint.name != "40_net_G_A.pth":
         raise ValueError("The demo requires the epoch-40 A-to-B generator")
-    torch.set_num_threads(cpu_threads())
     return NightTranslator(checkpoint=paths.gan_checkpoint, upstream=paths.cyclegan, device="cpu")
 
 
@@ -72,6 +86,7 @@ def translated(model, image):
         **{key: metadata[key] for key in ("model", "version", "epoch", "device", "sha256", "size")},
         "checkpoint": Path(metadata["checkpoint"]).name,
         "inference_ms": elapsed_ms,
+        **{key: metadata[key] for key in ("style", "publication") if key in metadata},
     }
 
 

@@ -256,7 +256,8 @@ def infer(cfg, rows, size, checkpoint, output):
         raise ValueError("sheet_limit must be positive")
     assets = [Path(row[k]) for row in rows for k in ("source_image", "source_label")]
     assets.extend(Path(row["prepared_image"]) for row in rows if "prepared_image" in row)
-    signature = digest([2, cfg["cycle_gan"]["commit"], cfg["seed"], size, limit, rows,
+    training = all(row["split"] == "train_day" for row in rows)
+    signature = digest([3 if training else 2, cfg["cycle_gan"]["commit"], cfg["seed"], size, limit, rows,
                         fingerprint([checkpoint, *assets])])
     if reusable(output, signature):
         return read_json(output / "manifest.json")
@@ -318,11 +319,18 @@ def infer(cfg, rows, size, checkpoint, output):
                     image.verify()
                 statistics.append(dict(filename=row["filename"], generated_name=filename,
                                        kind=kind, **photometry(path)))
-            reviews.append(dict(generated_name=filename, sha256=sha256(fake), decision="", reviewer=""))
+            image_hash = sha256(fake)
+            review = dict(generated_name=filename, sha256=image_hash, decision="", reviewer="")
+            if training:
+                row.update(sha256=image_hash, source_sha256=sha256(Path(row["source_image"])),
+                           source_label_sha256=sha256(Path(row["source_label"])), label_sha256=sha256(stage / row["input_label"]))
+                row["review_token"] = digest(row)
+                review["review_token"] = row["review_token"]
+            reviews.append(review)
         write_csv(stage / "photometry.csv", statistics,
                   ["filename", "generated_name", "kind", "brightness", "saturation", "contrast"])
         write_csv(stage / "preservation_review_template.csv", reviews,
-                  ["generated_name", "sha256", "decision", "reviewer"])
+                  ["generated_name", "sha256", "decision", "reviewer"] + (["review_token"] if training else []))
         write_json(stage / "manifest.json", manifest)
         write_json(stage / "inference.json", {"checkpoint": str(checkpoint), "sha256": sha256(checkpoint),
                    "epoch": epoch, "commit": cfg["cycle_gan"]["commit"], "size": size, "options": args})

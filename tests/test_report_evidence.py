@@ -66,6 +66,10 @@ def test_detector_roots_history_and_linked_evaluations(published):
     for sample in evidence.rows["sample_images"]:
         assert sample["kind"] == "annotated_predictions"
         assert sample["width"] == 16 and sample["height"] == 9
+    validation_only = Evidence(2, validation_only=True)
+    collect_detectors(validation_only, published.results, [])
+    assert {r["mode"] for r in validation_only.rows["detector_evaluation"]} == {"validation"}
+    assert all("evaluate_test" not in path for path in validation_only.sources)
 
 
 def test_gan_matching_uses_reference_inventory_and_omits_incomplete(tmp_path):
@@ -147,6 +151,8 @@ def test_comparisons_require_inventory_and_training_scope(tmp_path):
                                       ("C_V1", "yolov8m", "train-c", "different-validation")):
         evidence.add("detector_evaluation", **{**base, "comparison_group": scope}, experiment=arm, detector=model,
                      run=f"{arm}/{model}", train_fingerprint=train)
+    evidence.add("detector_evaluation", **base, experiment="E", detector="yolov8m", run="E/yolo-long",
+                 train_fingerprint="train-e", configured_epochs=30, comparison_design="matched replacement")
     collect_comparisons(evidence)
     rows = evidence.rows["detector_comparisons"]
     arm = next(r for r in rows if r["comparison"] == "experiment" and r.get("run") == "A/yolov8m")

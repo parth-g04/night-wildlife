@@ -11,7 +11,7 @@ import re
 from types import SimpleNamespace
 
 from .common import ROOT
-from .demo_artifacts import (ARTIFACT_ERRORS, detector_roots, number, per_class_metrics,
+from .demo_artifacts import (ARTIFACT_ERRORS, detector_roots, detector_runtime, number, per_class_metrics,
                              read_detector_run, read_evaluation, safe_file)
 from .scene_generation.storage import checksum, digest, publish, write_json
 
@@ -19,16 +19,17 @@ from .scene_generation.storage import checksum, digest, publish, write_json
 DETECTOR_ID = "dataset experiment seed profile detector isolation"
 EVALUATION_ID = "stage mode protocol inventory validation_inventory comparison_group"
 REPORT_SUBSETS = ("all", "day", "dusk", "night")
-REPORT_ARMS = ("A", "B", "C_V1", "D", "E")
+REPORT_ARMS = ("A", "B", "C_V1", "D", "E", "C_V2")
 REPORT_MODELS = ("yolov8m", "fasterrcnn_r50_fpn", "rtdetr_l")
 TABLES = {
+    "detector_runs": f"run {DETECTOR_ID} configured_epochs training_stage_seconds checkpoint_sha256 prepared_sha256 source duration_source",
     "detector_training": f"run {DETECTOR_ID} evaluator epoch metric value source",
     "detector_epoch_endpoints": (f"run {DETECTOR_ID} evaluator train_fingerprint validation_fingerprint metric "
                                  "configured_epochs first_recorded_epoch epoch_1 final_recorded_epoch final delta source"),
-    "detector_evaluation": (f"run {DETECTOR_ID} {EVALUATION_ID} subset status images objects "
+    "detector_evaluation": (f"run {DETECTOR_ID} {EVALUATION_ID} configured_epochs comparison_design plan_source subset status images objects "
                             "mAP50 mAP50-95 precision recall f1 operating_confidence match_iou train_fingerprint "
                             "latency_mean_ms latency_median_ms latency_p95_ms count_mae source"),
-    "detector_comparisons": (f"comparison axis group run {DETECTOR_ID} {EVALUATION_ID} subset status images objects "
+    "detector_comparisons": (f"comparison axis group run {DETECTOR_ID} {EVALUATION_ID} configured_epochs comparison_design plan_source subset status images objects "
                              "mAP50 mAP50-95 precision recall f1 operating_confidence match_iou train_fingerprint "
                              "latency_mean_ms latency_median_ms latency_p95_ms count_mae source"),
     "detector_per_class": (f"run {DETECTOR_ID} {EVALUATION_ID} subset species "
@@ -36,14 +37,18 @@ TABLES = {
     "detector_pr": f"run {DETECTOR_ID} {EVALUATION_ID} subset species iou recall precision source",
     "detector_historical": "stage protocol experiment split precision recall mAP50 mAP50-95 source",
     "dataset_distribution": "prepared dataset experiment seed profile split fingerprint dimension label count source",
+    "prepared_synthetic": "prepared dataset experiment seed profile kind dimension label count source",
     "handoff_validation": "handoff status dataset metric value source",
     "gan_checkpoints": ("run model epoch style samples_per_domain seed fid kid_mean kid_std kid_subset_size "
                         "kid_subsets small_sample_fid mean_grayscale_ssim feature_extractor weights_sha256 "
                         "input_resize feature_resize software comparison_group source_inventory "
-                        "reference_inventory generated_geometry checkpoint_sha256 inference_source sample_manifest source"),
+                        "reference_inventory generated_geometry checkpoint_sha256 inference_source release_source sample_manifest source"),
     "gan_loss": "run epoch iteration segment metric value source",
+    "gan_benchmarks": "run style device epochs elapsed_seconds day_images night_images steps_per_epoch plan_sha256 source plan_source",
+    "gan_dataset_distribution": "prepared domain measure category count source",
     "scene_comparison": "run version cohort dimension metric value source",
     "scene_screening": "run scene status dimension metric value source",
+    "scene_export_inventory": "run dimension label count source",
     "sam_quality": "run stage cohort asset_id category illumination metric value source",
     "sam_lineage": ("run v1_run asset_id category illumination sam_score mask_box_iou mask_inside_box "
                     "v1_structural_flags v2_eligible v2_holes v2_fragments v2_warnings source v1_source lineage_source"),
@@ -60,7 +65,7 @@ EVALUATION_STAGE = {"validation": "standalone_validation", "test": "final_test",
 
 
 class Evidence:
-    def __init__(self, sample_limit=0):
+    def __init__(self, sample_limit=0, validation_only=False):
         self.rows = {name: [] for name in TABLES}
         self.sources = {}
         self.issues = []
@@ -68,6 +73,7 @@ class Evidence:
         self.coverage = {}
         self.sample_limit = sample_limit
         self.samples = {}
+        self.validation_only = validation_only
 
     def issue(self, path, detail):
         self.issues.append({"path": str(path), "detail": str(detail)})
@@ -128,6 +134,18 @@ def collect_detectors(evidence, results, extra):
         except ARTIFACT_ERRORS as exc:
             evidence.issue(stage, exc)
     for root in roots:
+        locked_plan = None
+        path = root / "submission_plan.json"
+        if path.is_file():
+            try:
+                payload = path.read_bytes()
+                locked_plan = json.loads(payload)
+                if Path(locked_plan["output"]).resolve() != root:
+                    raise ValueError("Submission plan identifies a different detector root")
+                evidence.record(path, payload, "submission_plan", integrity="snapshot_only")
+            except ARTIFACT_ERRORS as exc:
+                locked_plan = None
+                evidence.issue(path, exc)
         for marker in sorted(root.glob("*/*/seed_*/*/prepared/_complete.json")):
             try:
                 collect_prepared(evidence, root, marker.parent)
@@ -139,7 +157,7 @@ def collect_detectors(evidence, results, extra):
                 if not folder.resolve().is_relative_to(root):
                     raise ValueError("Detector run escapes its registered root")
                 run = read_detector_run(root, folder)
-                collect_detector(evidence, run)
+                collect_detector(evidence, run, locked_plan)
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(marker, exc)
 
@@ -160,9 +178,21 @@ def collect_prepared(evidence, root, stage):
                              seed=seed, profile=profile, split=split, dimension=dimension, label=label,
                              fingerprint=composition.get("split_fingerprints", {}).get(split), count=number(count),
                              source=str(stage / "composition.json"))
+    items_file = stage / "items.json"
+    if items_file.is_file() and any(k != "real" and v for k, v in composition["splits"]["train"].get("kind", {}).items()):
+        items = [row for row in evidence.published(stage, "items.json")["train"] if row["kind"] != "real"]
+        for (kind,), rows in grouped(items, "kind"):
+            counts = {"images": {"positive": sum(bool(row["boxes"]) for row in rows),
+                                  "negative": sum(not row["boxes"] for row in rows)},
+                      "asset_scene_reuse": Counter(asset for row in rows for asset in set(row.get("asset_ids", [])))}
+            for dimension, values in counts.items():
+                for label, count in values.items():
+                    evidence.add("prepared_synthetic", prepared=str(stage), dataset=dataset, experiment=experiment,
+                                 seed=seed, profile=profile, kind=kind, dimension=dimension, label=label, count=count,
+                                 source=str(items_file))
 
 
-def collect_detector(evidence, run):
+def collect_detector(evidence, run, locked_plan=None):
     context = {key: getattr(run, key) for key in DETECTOR_ID.split()}
     context["run"] = str(run.folder)
     coverage = {**context, "checkpoint_sha256": run.checkpoint_hash,
@@ -173,7 +203,20 @@ def collect_detector(evidence, run):
     stage = run.folder / "training"
     training = evidence.published(stage, "training.json")
     composition = evidence.published(stage, "composition.json")
+    seconds, event = detector_runtime(run)
+    if event:
+        evidence.record(event, event.read_bytes(), "successful_training_event", integrity="snapshot_only")
+    evidence.add("detector_runs", **context, configured_epochs=run.settings.get("epochs"),
+                 training_stage_seconds=seconds, checkpoint_sha256=run.checkpoint_hash, prepared_sha256=run.prepared_hash,
+                 source=str(stage / "training.json"), duration_source=str(event) if event else None)
     fingerprints = composition.get("split_fingerprints", {})
+    design, plan_source = "standard", None
+    if locked_plan and locked_plan.get("matched_synthetic") is not None:
+        prepared = locked_plan["prepared"].get(run.experiment, {})
+        if (prepared.get("prepared_sha256") == run.prepared_hash and locked_plan["epochs"] == run.settings.get("epochs")
+                and locked_plan.get("profile", "pilot") == run.profile):
+            design = f"matched replacement, {locked_plan['matched_synthetic']} synthetic images"
+            plan_source = str(run.folder.parents[4] / "submission_plan.json")
     faster = run.detector == "fasterrcnn_r50_fpn"
     evaluator = "Torchvision + COCO AP" if faster else "Ultralytics"
     try:
@@ -207,12 +250,27 @@ def collect_detector(evidence, run):
         evidence.issue(stage / "history.json", exc)
     for stage in run.evaluation_paths:
         mode = stage.name.removeprefix("evaluate_")
+        if evidence.validation_only and mode != "validation":
+            coverage["evaluation"][mode] = "excluded_from_validation_bundle"
+            continue
         try:
             expected = read_evaluation(run, stage)
             record = evidence.published(stage, "metrics.json")
             if expected != record:
                 raise ValueError("Evaluation changed while collecting evidence")
-            collect_evaluation(evidence, context, stage, record, fingerprints.get("train"))
+            if mode == "test":
+                selection = run.folder / "final-selection"
+                if (selection / "_complete.json").is_file():
+                    value = evidence.published(selection, "selection.json")
+                    marker = read_json(stage / "_complete.json")
+                    if (marker["recipe"]["inputs"].get("selection") != checksum(selection / "_complete.json")
+                            or value["checkpoint_sha256"] != run.checkpoint_hash
+                            or value["test_inventory"] != record["evaluation_inventory"]
+                            or value["operating_confidence"] != record["operating_confidence"]):
+                        raise ValueError("Final evaluation disagrees with its freeze receipt")
+                    coverage["final_selection"] = value
+            collect_evaluation(evidence, context, stage, record, fingerprints.get("train"),
+                               run.settings.get("epochs"), design, plan_source)
             coverage["evaluation"][mode] = "published"
             if evidence.sample_limit:
                 from .report_evidence_media import detector_samples
@@ -235,7 +293,7 @@ def collect_epoch_endpoints(evidence, context, evaluator, stage, history, finger
                      source=str(stage / "history.json"))
 
 
-def collect_evaluation(evidence, context, stage, record, train_fingerprint):
+def collect_evaluation(evidence, context, stage, record, train_fingerprint, epochs=None, design="standard", plan_source=None):
     mode = record["mode"]
     group = digest([context["dataset"], context["profile"], context["seed"], context["isolation"],
                     record["protocol"], mode, record["evaluation_inventory"], record["metric_definition"],
@@ -251,6 +309,7 @@ def collect_evaluation(evidence, context, stage, record, train_fingerprint):
         operating = summary.get("operating", {}) if status == "complete" else {}
         latency = summary.get("latency_ms", {}) if status == "complete" else {}
         evidence.add("detector_evaluation", **identity, subset=subset, status=status, train_fingerprint=train_fingerprint,
+                     configured_epochs=epochs, comparison_design=design, plan_source=plan_source,
                      images=number(summary.get("images")), objects=number(summary.get("objects")),
                      **{key: number(ap.get(key)) for key in ("mAP50", "mAP50-95")},
                      **{key: number(operating.get(key)) for key in ("precision", "recall", "f1", "count_mae")},
@@ -278,7 +337,7 @@ def collect_comparisons(evidence):
     for row in evidence.rows["detector_evaluation"]:
         if row["subset"] not in REPORT_SUBSETS or row["mode"] not in {"validation", "test"}:
             continue
-        base = (row["comparison_group"], row["subset"])
+        base = (row["comparison_group"], row["subset"], row.get("configured_epochs"), row.get("comparison_design"))
         if row["experiment"] in REPORT_ARMS:
             groups[("experiment", row["detector"], *base)].append(row)
         if row["detector"] in REPORT_MODELS:
@@ -292,6 +351,7 @@ def collect_comparisons(evidence):
             if not matches:
                 scope = {key: rows[0][key] for key in ("dataset", "profile", "seed", "isolation", "stage", "mode",
                                                        "protocol", "inventory", "comparison_group", "subset")}
+                scope.update(configured_epochs=rows[0].get("configured_epochs"), comparison_design=rows[0].get("comparison_design"))
                 scope["detector" if comparison == "experiment" else "experiment"] = axis
                 matches = [{**scope, field: variant, "status": "no_matching_publication"}]
             for row in matches:
@@ -302,6 +362,8 @@ def collect_historical(evidence, path):
     payload = path.read_bytes()
     evidence.record(path, payload, "historical_baseline")
     for row in csv.DictReader(payload.decode("utf-8-sig").splitlines()):
+        if evidence.validation_only and not row["split"].startswith("val_"):
+            continue
         evidence.add("detector_historical", stage="historical", protocol="legacy Ultralytics baseline",
                      experiment=row["experiment"], split=row["split"], source=str(path),
                      **{key: number(row.get(key)) for key in ("precision", "recall", "mAP50", "mAP50-95")})
@@ -316,11 +378,34 @@ def collect_gan(evidence, results, extra):
         results / "gan_v2", *results.glob("gan_deadline/*/v2/*/results"), *extra) if path.is_dir()})
     evidence.roots["gan"] = list(map(str, roots))
     for root in roots:
+        prepared = root.parent / "dataset"
+        if root.name == "results" and (prepared / "_complete.json").is_file():
+            try:
+                payload = evidence.published_bytes(prepared, "statistics.csv", signature_only=True)
+                for stat in csv.DictReader(payload.decode("utf-8-sig").splitlines()):
+                    evidence.add("gan_dataset_distribution", prepared=str(prepared), domain=stat["domain"],
+                                 measure=stat["measure"], category=stat["category"], count=number(stat["count"]),
+                                 source=str(prepared / "statistics.csv"))
+            except ARTIFACT_ERRORS as exc:
+                evidence.issue(prepared, exc)
         for marker in sorted(root.glob("evaluation/*/*/_complete.json")):
             try:
                 collect_gan_metrics(evidence, root, marker.parent)
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(marker, exc)
+        for path in sorted(root.glob("runs/*/benchmark.json")):
+            try:
+                payload = path.read_bytes()
+                record = json.loads(payload)
+                plan = path.parent / "data" / "plan.json"
+                source = plan.read_bytes()
+                if sha256(source).hexdigest() != record["plan_sha256"]:
+                    raise ValueError("GAN benchmark does not match its saved training plan")
+                evidence.record(plan, source, "gan_training_plan", integrity="snapshot_only")
+                evidence.record(path, payload, "gan_training_benchmark", integrity="snapshot_only")
+                evidence.add("gan_benchmarks", run=str(path.parent), **record, source=str(path), plan_source=str(plan))
+            except ARTIFACT_ERRORS as exc:
+                evidence.issue(path, exc)
     logs = set()
     for root in roots:
         for log in root.glob("runs/*/training.log"):
@@ -372,6 +457,16 @@ def collect_gan_metrics(evidence, root, stage):
             provenance = {"checkpoint_sha256": info["sha256"], "inference_source": str(inference / "inference.json")}
         except ARTIFACT_ERRORS as exc:
             evidence.issue(inference, exc)
+    if model.startswith("v2_") and stage.name.endswith("_paired"):
+        release = root / "runs" / model / "checkpoint-publications" / stage.name.removesuffix("_paired")
+        if (release / "_complete.json").is_file():
+            try:
+                record = evidence.published(release, "checkpoint.json")
+                if record["epoch"] != epoch or record["sha256"] != provenance.get("checkpoint_sha256"):
+                    raise ValueError("V2 checkpoint publication does not match the evaluated generator")
+                provenance["release_source"] = str(release / "checkpoint.json")
+            except ARTIFACT_ERRORS as exc:
+                evidence.issue(release, exc)
     fields = ("seed", "fid", "kid_mean", "kid_std", "kid_subset_size", "kid_subsets", "mean_grayscale_ssim")
     evidence.add("gan_checkpoints", run=str(root), model=model, epoch=int(epoch), style=style,
                  samples_per_domain=count, **{key: number(row.get(key)) for key in fields},
@@ -420,6 +515,7 @@ def collect_scenes(evidence, results, extra):
             ("compare", "report.json", scene_comparison), ("screen", "report.json", scene_screening),
             ("compose", "items.json", scene_instances), ("screen", "items.json", scene_instances),
             ("export", "report.json", scene_export),
+            ("export", "provenance.json", scene_export_inventory),
             ("segment", "items.json", sam_v1), ("asset-quality", "items.json", sam_v2),
             ("asset-quality", "report.json", sam_summary), ("usable-assets", "report.json", sam_summary),
         ):
@@ -539,6 +635,22 @@ def scene_export(evidence, root, stage, source, values):
                      cohort="export", dimension="export", metric=metric, value=value, source=source)
 
 
+def scene_export_inventory(evidence, root, stage, source, manifest):
+    counts = {key: Counter() for key in ("images", "class_boxes", "class_images", "species_boxes", "asset_scene_reuse")}
+    counts["images"].update({"positive": 0, "negative": 0})
+    for exported in manifest["scenes"]:
+        rows = exported["scene"]["instances"]
+        counts["images"]["positive" if rows else "negative"] += 1
+        counts["class_boxes"].update(row["class"] for row in rows)
+        counts["class_images"].update({row["class"] for row in rows})
+        counts["species_boxes"].update(row["asset_approval"]["species"] for row in rows
+                                        if row.get("asset_approval", {}).get("species"))
+        counts["asset_scene_reuse"].update({row["asset_id"] for row in rows})
+    for dimension, values in counts.items():
+        for label, count in sorted(values.items()):
+            evidence.add("scene_export_inventory", run=str(root), dimension=dimension, label=label, count=count, source=source)
+
+
 def scene_instances(evidence, root, stage, source, scenes):
     cohort = "rendered" if stage == "compose" else "review_candidates"
     use = Counter()
@@ -588,6 +700,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="New report directory")
     parser.add_argument("--dpi", type=int, default=300, help="PNG resolution (default 300)")
     parser.add_argument("--samples-per-stage", type=int, default=4, help="Sample images per publication (0 disables)")
+    parser.add_argument("--validation-only", action="store_true", help="Omit detector test and supplemental results for selection")
     args = parser.parse_args(argv)
     output = args.output.resolve()
     if output.exists() or args.dpi < 150:
@@ -596,7 +709,7 @@ def main(argv=None):
         parser.error("Choose between 0 and 20 samples per publication")
 
     results = args.results.resolve()
-    evidence = Evidence(args.samples_per_stage)
+    evidence = Evidence(args.samples_per_stage, args.validation_only)
     collect_detectors(evidence, results, args.detector_root)
     collect_comparisons(evidence)
     collect_historical(evidence, ROOT / "docs" / "baseline_comparison.csv")
@@ -620,7 +733,7 @@ def main(argv=None):
     modules = ("report_evidence.py", "report_evidence_plots.py", "report_evidence_media.py", "report_rtdetr.py",
                "demo_artifacts.py", "scene_generation/storage.py")
     code = {name: checksum(Path(__file__).parent / name) for name in modules}
-    signature = digest([evidence.sources, code, args.dpi, evidence.sample_limit])
+    signature = digest([evidence.sources, code, args.dpi, evidence.sample_limit, evidence.validation_only])
     with publish(output, signature) as stage:
         products = {}
         for row in evidence.rows["sample_images"]:
@@ -647,6 +760,7 @@ def main(argv=None):
             item["sha256"] = checksum(stage / filename)
         write_json(stage / "evidence_manifest.json", dict(
             schema=2, results=str(results), png_dpi=args.dpi, samples_per_stage=evidence.sample_limit,
+            validation_only=evidence.validation_only,
             collector_sha256=code, matplotlib=charts.version,
             roots=evidence.roots, sources=evidence.sources, coverage=evidence.coverage, issues=evidence.issues,
             outputs=products, empty_tables=[name for name, rows in evidence.rows.items() if not rows]))

@@ -49,3 +49,6 @@ training, the shared COCO evaluator, and exact DGX commands.
 
 Use the [report evidence runbook](docs/REPORT_EVIDENCE.md) to collect submission
 figures and tables from published DGX runs and review nighttime quality findings.
+
+The [submission runbook](docs/SUBMISSION_DGX.md) covers matched 30-epoch detector
+runs, approved augmentation, and the validation-based freeze before final testing.

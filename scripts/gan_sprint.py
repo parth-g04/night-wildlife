@@ -28,8 +28,8 @@ from gan_v2_quality import evaluate
 from hardware import check_gpu, machine
 from make_synthetic_dataset import sha256
 from prepare_gan_v2 import prepare
-from src.demo_artifacts import published_document
-from src.scene_generation.storage import assert_file, safe_id
+from src.demo_artifacts import published_document, read_gan_v2_release
+from src.scene_generation.storage import assert_file, publish, safe_id
 
 
 def admission(device):
@@ -117,6 +117,24 @@ def evaluate_pilot(cfg, epoch, count, compare_v1, style="ir"):
     v2_inference(cfg, style, "pilot", epoch)
     metrics = evaluate(cfg, "v2", style, "pilot", epoch, count, paired=True)
     log("v2_metrics", style=style, file=metrics, values=read_json(metrics))
+    checkpoint = run / "checkpoints" / name / f"{epoch}_net_G_A.pth"
+    inference = results / "validation" / name / str(epoch) / "inference.json"
+    info = read_json(inference)
+    assert_file(checkpoint, info["sha256"])
+    if Path(info["checkpoint"]).resolve() != checkpoint.resolve():
+        raise ValueError("Validation inference does not refer to the requested checkpoint")
+    plan = run / "data" / "plan.json"
+    release = run / "checkpoint-publications" / f"{epoch}_n{count}"
+    receipt = dict(version="v2", epoch=epoch, style=style, direction="AtoB", size=info["size"],
+                   commit=info["commit"], checkpoint=checkpoint.relative_to(run).as_posix(), sha256=info["sha256"],
+                   plan_sha256=sha256(plan), inference_sha256=sha256(inference), metrics_sha256=sha256(metrics))
+    if release.exists():
+        if published_document(release, "checkpoint.json", read_json(release / "_complete.json")) != receipt:
+            raise ValueError("Published V2 checkpoint receipt differs from validation")
+    else:
+        with publish(release, digest(receipt)) as stage:
+            write_json(stage / "checkpoint.json", receipt)
+    log("v2_demo_checkpoint_published", publication=release, checkpoint=checkpoint)
     if compare_v1:
         infer(cfg, list(source_rows(cfg, entries, 256, None)), 256,
               cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth", results / "compare_v1" / "40")
@@ -172,6 +190,9 @@ def main(argv=None):
     quality.add_argument("--epoch", type=int, default=2)
     quality.add_argument("--count", type=int, default=32)
     quality.add_argument("--compare-v1", action="store_true")
+    translate_v2 = stages.add_parser("v2-translate-train")
+    translate_v2.add_argument("--epoch", type=int, required=True)
+    translate_v2.add_argument("--count", type=int, required=True, help="Sample count on the published validation receipt")
     app = stages.add_parser("app-smoke")
     app.add_argument("--device", default="cpu")
     app.add_argument("--image", help="Use this file as a simulated application upload")
@@ -255,6 +276,12 @@ def main(argv=None):
             if args.count < 2 or args.epoch < 1:
                 raise ValueError("Evaluation needs at least two samples and a positive checkpoint epoch")
             evaluate_pilot(pilot_cfg, args.epoch, args.count, args.compare_v1, style)
+        elif args.stage == "v2-translate-train":
+            release = workspace / "results" / "runs" / f"v2_{style}_pilot" / "checkpoint-publications" / f"{args.epoch}_n{args.count}"
+            receipt = read_gan_v2_release(release)
+            assert_file(receipt["checkpoint"], receipt["sha256"])
+            admission("cuda:0")
+            v2_inference(pilot_cfg, style, "pilot", args.epoch, training=True)
         elif args.stage == "app-smoke":
             app_smoke(cfg, root, args.device, args.image, fresh=args.fresh)
         else:

@@ -5,8 +5,9 @@ import logging
 import streamlit as st
 
 from src.demo_artifacts import (ARTIFACT_ERRORS, comparison_key, configured_paths, discover_detectors,
-                                gan_results, historical_results, metric_row, number, per_class_metrics,
-                                read_evaluation, read_training_validation, scene_identity, selectable_runs, stamp)
+                                detector_runtime, gan_results, historical_results, metric_row, number, per_class_metrics,
+                                read_evaluation, read_gan_v2_release, read_training_validation, scene_identity,
+                                selectable_runs, stamp)
 from src.demo_inference import (category_options, decode_upload, detect, generate_scene, input_id,
                                 load_detector, load_scene, translated, translator)
 from src.scene_generation.composition import Rejected
@@ -28,7 +29,9 @@ STYLE = """
 """
 PAGES = ("Project overview", "Day-to-night translation", "Controlled scenes", "Wildlife detection",
          "Research results")
-ARMS = ("A", "B", "C_V1", "D", "E")
+ARMS = ("A", "B", "C_V1", "D", "E", "C_V2")
+EVALUATION_TYPES = {"validation": "Standalone validation", "test": "Held-out final test",
+                    "stress": "Standalone stress diagnostic", "cross": "Standalone cross-dataset"}
 STYLES = {"ir": "Infrared-like", "rgb": "Color nighttime"}
 
 
@@ -53,8 +56,8 @@ def gan_metrics(paths, refresh):
 
 
 @st.cache_resource(max_entries=1, show_spinner=False)
-def gan_resource(paths, revision):
-    return translator(paths)
+def gan_resource(paths, revision, release=None):
+    return translator(paths, release)
 
 
 @st.cache_resource(ttl=120, max_entries=1, show_spinner=False)
@@ -62,9 +65,14 @@ def scene_resource(paths, revision):
     return load_scene(paths)
 
 
-@st.cache_resource(max_entries=2, show_spinner=False)
+@st.cache_resource(max_entries=1, show_spinner=False)
 def detector_resource(run, revision):
     return load_detector(run, revision)
+
+
+@st.cache_data(ttl=30, max_entries=64, show_spinner=False)
+def run_duration(run):
+    return detector_runtime(run)[0]
 
 
 def heading(title, detail):
@@ -115,29 +123,45 @@ def overview(paths, runs):
 
 
 def translation(paths):
-    heading("Day-to-night translation", "Run CycleGAN V1 epoch 40 on a fresh RGB upload using the CPU.")
-    revision = (stamp(paths.gan_checkpoint), stamp(paths.cyclegan / "models/networks.py"))
-    ready = paths.gan_checkpoint.name == "40_net_G_A.pth" and all(revision)
+    heading("Day-to-night translation", "Run a published CycleGAN checkpoint on a fresh RGB upload using the CPU.")
+    release, v2 = paths.gan_v2_release, None
+    if release:
+        try:
+            v2 = read_gan_v2_release(release)
+        except ARTIFACT_ERRORS:
+            st.warning("The configured V2 checkpoint publication is unavailable or failed verification.")
+    choices = ["V1 · epoch 40"]
+    if v2:
+        choices.append(f"V2 · {v2['style']} · epoch {v2['epoch']}")
+    use_v2 = len(choices) > 1 and st.selectbox("Checkpoint", choices) != choices[0]
+    checkpoint = v2["checkpoint"] if use_v2 else paths.gan_checkpoint
+    selected_release = release if use_v2 else None
+    revision = (str(checkpoint), stamp(checkpoint), stamp(paths.cyclegan / "models/networks.py"),
+                stamp(release / "_complete.json") if use_v2 else None)
+    ready = bool((use_v2 or checkpoint.name == "40_net_G_A.pth") and revision[1] and revision[2])
     if not ready:
-        st.info("The epoch-40 checkpoint or CycleGAN network file is unavailable.")
+        checkpoint_label = "published V2 checkpoint" if use_v2 else "epoch-40 checkpoint"
+        st.info(f"The {checkpoint_label} or CycleGAN network file is unavailable.")
+    if use_v2:
+        st.caption("Uploads use the full frame. The verified checkpoint was evaluated using the publication’s reviewed camera crops.")
     source = upload("Daytime photograph", "gan_upload")
     identity = (source[1], revision) if source else None
     if st.button("Translate to nighttime", type="primary", disabled=not (source and ready), key="translate"):
         st.session_state.pop("gan_result", None)
         try:
             with st.spinner("Running CycleGAN on CPU…"):
-                data, metadata = translated(gan_resource(paths, revision), source[0])
+                data, metadata = translated(gan_resource(paths, revision, selected_release), source[0])
             st.session_state["gan_result"] = (identity, data, metadata)
         except Exception:
             logger.exception("CycleGAN translation failed")
-            st.error("Translation failed. Check the epoch-40 checkpoint and CPU backend in the server log.")
+            st.error("Translation failed. Check the selected checkpoint and CPU backend in the server log.")
     entry = st.session_state.get("gan_result")
     left, right = st.columns(2)
     if source:
         left.image(source[0], caption="Original RGB image", width="stretch")
     if entry and entry[0] == identity:
         _, data, metadata = entry
-        right.image(data, caption="CycleGAN output · 256 × 256", width="stretch")
+        right.image(data, caption=f"CycleGAN output · {metadata['size']} × {metadata['size']}", width="stretch")
         right.download_button("Download nighttime PNG", data, "nighttime.png", "image/png")
         st.caption("To run detection on this output, select GAN translation in Wildlife detection.")
         st.json(metadata, expanded=False)
@@ -254,6 +278,14 @@ def detection_page(paths, runs):
     source = upload("Wildlife photograph", "detector_upload") if data is None else (decode_upload(data), input_id(data))
     confidence = st.slider("Minimum confidence", .05, .95, .25, step=.05)
     run = by_key[key] if key else None
+    if run:
+        seconds = run_duration(run)
+        with st.expander("Checkpoint provenance"):
+            st.json({"dataset": run.dataset, "experiment": run.experiment, "profile": run.profile, "seed": run.seed,
+                     "epochs_configured": run.settings.get("epochs"), "training_stage_seconds": seconds,
+                     "checkpoint_sha256": run.checkpoint_hash, "prepared_publication_sha256": run.prepared_hash,
+                     "training_publication_sha256": run.training_hash, "publication": str(run.folder),
+                     "evaluations": [EVALUATION_TYPES[p.name.removeprefix("evaluate_")] for p in run.evaluation_paths]})
     revision = stamp(run.checkpoint) if run else None
     identity = (key, revision, source[1], confidence) if source else None
     if st.button("Run wildlife detection", type="primary", disabled=not (run and source and revision), key="detect"):
@@ -298,7 +330,7 @@ def results_page(paths, runs, refresh):
                      group[1] == "smoke", group[4] != "validation", group))
     if choices:
         group = st.selectbox("Evaluation cohort", choices,
-                             format_func=lambda g: f"{g[0]} · {g[1]} · seed {g[2]} · {g[4]} · {g[3]} · {g[6][:10]} / {g[7][:8]}",
+                             format_func=lambda g: f"{g[0]} · {g[1]} · seed {g[2]} · {EVALUATION_TYPES[g[4]]} · {g[3]} · {g[6][:10]} / {g[7][:8]}",
                              key="cohort")
         records = groups[group]
         subset = st.selectbox("Evaluation subset", sorted({key for _, r in records for key in r["subsets"]},
@@ -307,6 +339,8 @@ def results_page(paths, runs, refresh):
         for run, record in records:
             values = metric_row(record, subset)
             rows.append({"Experiment": run.experiment, "Detector": run.detector, "Run": run.key,
+                         "Epochs configured": run.settings.get("epochs"), "Training stage (s)": run_duration(run),
+                         "Evaluation": EVALUATION_TYPES[record["mode"]],
                          "Status": "Published" if values else "Unavailable",
                          "Operating confidence": record["operating_confidence"], **(values or {})})
         for arm in ARMS:
@@ -323,6 +357,7 @@ def results_page(paths, runs, refresh):
                 st.dataframe(class_rows, hide_index=True, width="stretch")
         st.caption(f"{record['annotation']} · confidence selected on {record['threshold_selected_on']}")
         st.json({"protocol": record["protocol"], "evaluation_inventory": record["evaluation_inventory"],
+                 "checkpoint_sha256": run.checkpoint_hash, "training_publication_sha256": run.training_hash,
                  "validation_inventory": record["validation_inventory"], "definition": record["metric_definition"],
                  "training_composition": record["composition"].get("splits", {}),
                  "eligibility": record["composition"].get("eligibility"),
@@ -340,7 +375,7 @@ def results_page(paths, runs, refresh):
                "These values stay separate from standalone evaluation and may differ from the selected best checkpoint.")
     training_rows = []
     for run in runs:
-        if run.profile != "pilot" or run.isolation != "Leakage-screened":
+        if run.profile == "smoke" or run.isolation != "Leakage-screened":
             continue
         try:
             row = training_validation(run, stamp(run.folder / "training/history.json"))
@@ -348,11 +383,12 @@ def results_page(paths, runs, refresh):
             continue
         if row:
             training_rows.append({"Dataset": run.dataset, "Experiment": run.experiment, "Detector": run.detector,
-                                  "Profile": run.profile, "Seed": run.seed, "Run": run.key, **row})
+                                  "Profile": run.profile, "Seed": run.seed, "Run": run.key,
+                                  "Training stage (s)": run_duration(run), **row})
     if training_rows:
         st.dataframe(training_rows, hide_index=True, width="stretch")
     else:
-        st.info("No published leakage-screened pilot training-time validation history was found.")
+        st.info("No published leakage-screened training-time validation history was found.")
     st.subheader("GAN image-distribution metrics")
     distribution = gan_metrics(paths, refresh)
     if distribution:

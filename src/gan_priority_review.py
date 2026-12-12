@@ -39,9 +39,13 @@ def inventory(cfg, pool):
             dimensions = image.size
         layout = layout_for(entry, dimensions, assigned)
         domain = reviewed.get(key, candidates.get(key, key[0]))
-        boxes = read_boxes(entry.label, len(CLASSES))
+        invalid_label = False
+        try:
+            boxes = read_boxes(entry.label, len(CLASSES))
+        except ValueError:
+            boxes, invalid_label = [], True
         grouped[layout].append(dict(key=key, domain=domain, verified=key in reviewed and domain != "exclude",
-                                    dimensions=dimensions, boxes=boxes,
+                                    boxes=boxes, invalid_label=invalid_label,
                                     safe=[f for f in (0., *CROP_FRACTIONS) if fits(dimensions, boxes, f, minimum)]))
     return grouped
 
@@ -60,8 +64,13 @@ def shortlist(groups, seed, train, validation, per_group):
                         queue.startswith("val_") and r["domain"] != "exclude")]
             usable = [r for r in matching if fraction in r["safe"]]
             known = sum(r["verified"] for r in usable)
+            agreement = len(matching)/len(members)
+            if queue == "val_night":
+                domains = Counter(r["domain"] for r in matching if r["verified"])
+                agreement = max(domains.values()) / sum(domains.values()) if domains else None
             scores = dict(layout=layout, queue=queue, group_size=len(members), usable=len(usable), already_verified=known,
-                          labeled=sum(bool(r["boxes"]) for r in members), illumination_agreement=len(matching)/len(members),
+                          labeled=sum(bool(r["boxes"]) for r in members),
+                          invalid_labels=sum(r["invalid_label"] for r in members), illumination_agreement=agreement,
                           proposed_crop=fraction, shortlisted=0,
                           reason=("eligible for review" if usable else "no usable frames for this queue"))
             ranks.append((scores, usable))
@@ -71,7 +80,8 @@ def shortlist(groups, seed, train, validation, per_group):
         ranked = sorted(((report, frames) for report, frames in ranks if report["queue"] == queue),
                         key=lambda pair: (-pair[0]["already_verified"], -pair[0]["usable"],
                                           -pair[0]["labeled"]/pair[0]["group_size"],
-                                          -pair[0]["illumination_agreement"], -pair[0]["proposed_crop"], pair[0]["layout"]))
+                                          -(pair[0]["illumination_agreement"] or 0),
+                                          -pair[0]["proposed_crop"], pair[0]["layout"]))
         for index, (report, frames) in enumerate(ranked, 1):
             take = min(budget, per_group, len(frames))
             ranked_frames = sorted(frames, key=lambda r: (not r["verified"], digest([seed, queue, r["key"]])))

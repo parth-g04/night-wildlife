@@ -144,6 +144,8 @@ class Charts:
             subset = "overall" if first["subset"] == "all" else first["subset"]
             stage = first["stage"].replace("_", " ").capitalize()
             context = f"{first['dataset']} · {first['profile']} · seed {first['seed']}"
+            if first.get("configured_epochs"):
+                context += f" · {first['configured_epochs']} epochs"
             for metric in ("mAP50", "mAP50-95"):
                 measured = [row for row in items if row.get(metric) is not None]
                 if len({row[field] for row in measured}) < 2:
@@ -164,6 +166,8 @@ class Charts:
                         measured.append({field: variant, metric: float("nan")})
                 measured.sort(key=lambda row: variants.index(row[field]))
                 caption = f"{stage} · {subset} · {MODEL_NAMES.get(axis, axis)}\n{context} · inventory {first['inventory'][:10]}"
+                if first.get("comparison_design", "standard") not in ("standard", None):
+                    caption += f"\n{first['comparison_design']}"
                 self.bars(f"detector_compare_{comparison}", (axis, first["stage"], subset, metric, group), caption,
                           f"COCO {ap_label(metric)}", measured, label, metric, (0, 1.02))
 

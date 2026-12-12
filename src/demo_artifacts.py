@@ -1,6 +1,7 @@
 """Read-only discovery of published research artifacts for the local demo."""
 from dataclasses import dataclass
 import csv
+from datetime import datetime
 import math
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ class Paths:
     scene_profile: str
     gan_checkpoint: Path
     cyclegan: Path
+    gan_v2_release: Path | None = None
 
 
 def configured_paths():
@@ -47,6 +49,7 @@ def configured_paths():
         gan_checkpoint=local_path(env.get("NIGHTWILDLIFE_GAN_CHECKPOINT",
                                           str(results / "gan_checkpoints/serengeti_cyclegan_full/40_net_G_A.pth"))),
         cyclegan=local_path(env.get("NIGHTWILDLIFE_CYCLEGAN", "external/cyclegan")),
+        gan_v2_release=local_path(env["NIGHTWILDLIFE_GAN_V2_RELEASE"]) if env.get("NIGHTWILDLIFE_GAN_V2_RELEASE") else None,
     )
 
 
@@ -117,8 +120,76 @@ class DetectorRun:
 
     @property
     def title(self):
+        epochs = self.settings.get("epochs")
+        schedule = f" · {epochs} epochs" if epochs else ""
         return (f"{self.detector} · {self.dataset} / {self.experiment} · {self.profile} · "
-                f"seed {self.seed} · {self.isolation} · {self.key}")
+                f"seed {self.seed}{schedule} · {self.isolation} · {self.key}")
+
+
+def detector_runtime(run):
+    """Read the earliest successful training event for this publication."""
+    training = run.folder / "training"
+    try:
+        marker_path = training / "_complete.json"
+        if checksum(marker_path) != run.training_hash:
+            return None, None
+        marker = read_json(marker_path)
+    except ARTIFACT_ERRORS:
+        return None, None
+    signature = marker.get("recipe", {}).get("run_signature") if marker.get("recipe") else None
+    if signature is None:
+        return None, None
+    identity = {key: getattr(run, key) for key in ("dataset", "experiment", "detector", "seed", "profile")}
+    candidates = []
+    for folder in (run.folder.parents[4] / "logs").glob("train-*"):
+        try:
+            path = folder / "event.json"
+            event = read_json(path)
+            if (event["exit_code"] == 0 and event["configuration_implementation"] == signature
+                    and str(training) in event["outputs"] and all(event[key] == value for key, value in identity.items())):
+                start, end = (datetime.fromisoformat(event[key]) for key in ("started", "finished"))
+                if start <= end:
+                    candidates.append((end, (end-start).total_seconds(), path))
+        except ARTIFACT_ERRORS:
+            continue
+    if not candidates:
+        return None, None
+    _, seconds, path = min(candidates)
+    return seconds, path
+
+
+def read_gan_v2_release(release):
+    marker = read_json(safe_file(release, "_complete.json"))
+    record = published_document(release, "checkpoint.json", marker)
+    run = release.parent.parent
+    style, epoch, size = record["style"], record["epoch"], record["size"]
+    if (release.parent.name != "checkpoint-publications" or record["version"] != "v2" or record["direction"] != "AtoB"
+            or style not in {"ir", "color"} or run.name != f"v2_{style}_pilot" or type(epoch) is not int or epoch < 1
+            or type(size) is not int or size < 32 or size % 4):
+        raise ValueError("Invalid published V2 generator")
+    epoch_text, sep, sample_count = release.name.partition("_n")
+    if not sep or epoch_text != str(epoch) or not sample_count.isdigit() or int(sample_count) < 2:
+        raise ValueError("Invalid V2 checkpoint publication identity")
+    expected = f"checkpoints/{run.name}/{epoch}_net_G_A.pth"
+    if record["checkpoint"] != expected:
+        raise ValueError("V2 checkpoint path differs from its run and epoch")
+    checkpoint = safe_file(run, expected)
+    plan = safe_file(run, "data/plan.json")
+    results = run.parent.parent
+    inference = safe_file(results, f"validation/{run.name}/{epoch}/inference.json")
+    metrics = safe_file(results, f"evaluation/{run.name}/{release.name}_paired/metrics.json")
+    for path, key in ((plan, "plan_sha256"), (inference, "inference_sha256"), (metrics, "metrics_sha256")):
+        if checksum(path) != record[key]:
+            raise ValueError(f"V2 checkpoint provenance changed: {path}")
+        if not read_json(safe_file(path.parent, "_complete.json")).get("signature"):
+            raise ValueError(f"Incomplete V2 checkpoint provenance: {path.parent}")
+    training, prediction, validation = (read_json(path) for path in (plan, inference, metrics))
+    if (training["size"] != size or training["style"] != style or training["commit"] != record["commit"]
+            or prediction["sha256"] != record["sha256"] or int(prediction["epoch"]) != epoch
+            or validation["model"] != run.name or int(validation["epoch"]) != epoch
+            or validation["samples_per_domain"] != int(sample_count)):
+        raise ValueError("V2 checkpoint, training and validation identities disagree")
+    return {**record, "checkpoint": checkpoint}
 
 
 def read_detector_run(root, folder):
@@ -181,7 +252,7 @@ def selectable_runs(runs, profile, historical=False):
     return sorted((run for run in runs if run.profile == profile and run.checkpoint
                    and (historical or run.isolation == "Leakage-screened")),
                   key=lambda run: (run.detector != "yolov8m", run.isolation != "Leakage-screened",
-                                   run.experiment != "D", run.seed != 42, run.title))
+                                   run.experiment != "D", run.seed != 42, run.settings.get("epochs") or 0, run.title))
 
 
 def read_training_validation(run):

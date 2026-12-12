@@ -31,6 +31,8 @@ Discovery includes `results/detector_experiments/` and its versioned roots, incl
 
 Figures are 300 DPI by default. `evidence_manifest.json` records the discovered roots, run coverage, source and output hashes, plot inputs, publication integrity and skipped artifacts. Empty CSVs retain their column headers. Blank values indicate unavailable measurements and numeric zero is preserved. Review `issues` and `empty_tables` before placing figures in the report.
 
+Use `--validation-only` for selection evidence. It omits held-out detector test and diagnostic outputs. Matched standalone figures group by configured training duration and keep the locked matched-replacement runs separate from standard augmentation.
+
 | Evidence | Use in the report |
 | --- | --- |
 | `gan_checkpoints.csv`, FID/KID figures | Compare within the same `comparison_group`, which binds the ordered validation sources and reference geometry, reference style, sample count, seed and feature protocol. The generated geometry hash shows when preprocessing differs between models. KID bars show the reported subset standard deviation. Small-sample FID is exploratory. |
@@ -45,6 +47,8 @@ Figures are 300 DPI by default. `evidence_manifest.json` records the discovered 
 | `sam_quality.csv`, `sam_lineage.csv`, SAM figures | Show V1 candidate checks, V2 automatic screening and the published anatomy review summary. The lineage table joins the same cutouts to the V1 segment receipt referenced by V2. V2 reuses the SAM masks and applies extra cutout checks. The counts describe a screening funnel, with no new SAM model evaluation. |
 | `sample_images.csv`, `images/`, annotated PNG plates | Use saved GAN checkpoint/preservation sheets, SAM review sheets, scene comparison sheets, scene image/overlay pairs and detector overlays. Copied files retain the original bytes and dimensions. PNG plates use the requested DPI. Detector overlays are the evaluator's saved examples, which prioritize count errors. They are illustrative examples with split and run labels. During model selection use validation examples. |
 | `rtdetr_diagnostics.json`, RT-DETR learning-rate figures | Inspect the published pilot settings, backend version, per-epoch AP, loss and learning-rate columns. When retained, the native `args.yaml` and `results.csv` are snapshotted and the CSV is checked against the published history. [Follow-up procedure](RTDETR_FOLLOWUP.md) |
+| `detector_runs.csv`, `gan_benchmarks.csv`, `gan_dataset_distribution.csv` | Review detector epochs and reported stage time, timed GAN feasibility jobs, and verified GAN preparation counts. The manifest binds frozen test records when published and identifies the CycleGAN checkpoint release linked to a validation run. |
+| `scene_export_inventory.csv`, `prepared_synthetic.csv` | Read the actual export positives, negatives, class/species coverage and asset reuse, plus the synthetic scene composition and reuse retained by detector preparation. |
 
 ## CycleGAN V1 inference findings
 
