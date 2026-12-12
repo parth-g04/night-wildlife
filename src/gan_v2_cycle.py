@@ -7,6 +7,7 @@ import random
 import shutil
 import subprocess
 import sys
+from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
@@ -173,6 +174,8 @@ def train(cfg, style="ir", mode="pilot"):
         plan = dict(commit=options["commit"], seed=seed, size=size, constant_epochs=constant,
                     decay_epochs=decay, save_every=every, workers=workers, learning_rate=lr,
                     dataset=str(dataset), style=style, mode=mode)
+        if provenance := options.get("screened_provenance"):
+            plan.update(cohort="automatically_screened", screened_provenance=provenance)
         if initial:
             plan["v1_initialization"] = {key: {"path": str(path), "sha256": sha256(path)} for key, path in initial.items()}
         signature = digest([2, plan, by_side, fingerprint(assets)])
@@ -197,6 +200,17 @@ def train(cfg, style="ir", mode="pilot"):
         if previous == total:
             log("training_complete", run=run, epoch=total, reused=True)
             return
+        if options.get("screened_provenance") and model.is_dir():
+            # Upstream rewrites these filenames. Preserve interrupted checkpoint writes and the
+            # previous latest alias while continuing from a complete numbered checkpoint.
+            partial = [path for path in model.glob("*_net_*.pth")
+                       if (prefix := path.name.split("_", 1)[0]) == "latest"
+                       or prefix.isdigit() and int(prefix) > previous]
+            if partial:
+                archive = run / "interrupted-checkpoints" / uuid4().hex
+                archive.mkdir(parents=True)
+                for path in partial:
+                    path.rename(archive / path.name)
         args = [*cycle_options(size), "--model", "cycle_gan", "--dataset_mode", "unaligned",
                 "--dataroot", data, "--netD", "basic", "--n_epochs", constant,
                 "--n_epochs_decay", decay, "--num_threads", workers, "--save_epoch_freq", every,
@@ -371,8 +385,10 @@ def infer(cfg, rows, size, checkpoint, output):
             reviews.append(review)
         write_csv(stage / "photometry.csv", statistics,
                   ["filename", "generated_name", "kind", "brightness", "saturation", "contrast"])
-        write_csv(stage / "preservation_review_template.csv", reviews,
-                  ["generated_name", "sha256", "decision", "reviewer"] + (["review_token"] if training else []))
+        fields = ["generated_name", "sha256", "decision", "reviewer"] + (["review_token"] if training else [])
+        if training and any(row.get("cohort") == "automatically_screened" for row in manifest):
+            fields.extend(("animal_preserved", "boxes_align", "annotations_complete"))
+        write_csv(stage / "preservation_review_template.csv", reviews, fields)
         write_json(stage / "manifest.json", manifest)
         write_json(stage / "inference.json", {"checkpoint": str(checkpoint), "sha256": sha256(checkpoint),
                    "epoch": epoch, "commit": cfg["cycle_gan"]["commit"], "size": size, "options": args})
@@ -427,6 +443,8 @@ def v2_inference(cfg, style, mode, epoch, training=False):
     if plan["commit"] != cfg["cycle_gan"]["commit"]:
         raise ValueError(f"Configured CycleGAN commit differs from the training plan: {run}")
     if training:
+        if plan.get("cohort") == "automatically_screened":
+            raise ValueError("Use the distinct screening translation review workflow for this cohort")
         manifest = verify_prepared(paths["dataset"], required=("day", f"night_{style}"))
         entries = []
         for row in manifest:

@@ -1,8 +1,11 @@
 from pathlib import Path
-import numpy as np
+import sys
 import pandas as pd
 import cv2
 from tqdm import tqdm
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.gan_illumination import illumination_metrics
 
 ROOT = (
     Path.home()
@@ -36,43 +39,13 @@ for split in ["train_day", "train_night"]:
 
         h, w = image.shape[:2]
 
-        # Analyze the central region to reduce the
-        # influence of camera information strips.
-        # Original images remain completely unchanged.
-        content = image[
-            int(h * 0.1):int(h * 0.9),
-            int(w * 0.05):int(w * 0.95)
-        ]
-
-        gray = cv2.cvtColor(
-            content, cv2.COLOR_BGR2GRAY
-        )
-
-        hsv = cv2.cvtColor(
-            content, cv2.COLOR_BGR2HSV
-        )
-
-        saturation = hsv[:, :, 1]
-
         rows.append({
             "filename": path.name,
             "split": split,
             "path": str(path),
             "width": w,
             "height": h,
-            "mean_brightness": float(gray.mean()),
-            "median_brightness": float(np.median(gray)),
-            "contrast": float(gray.std()),
-            "mean_saturation": float(saturation.mean()),
-            "dark_pixel_pct": float(
-                (gray < 40).mean() * 100
-            ),
-            "bright_pixel_pct": float(
-                (gray > 200).mean() * 100
-            ),
-            "low_saturation_pct": float(
-                (saturation < 15).mean() * 100
-            )
+            **illumination_metrics(image),
         })
 
 df = pd.DataFrame(rows)

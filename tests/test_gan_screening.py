@@ -1,0 +1,282 @@
+"""CPU regression coverage for screened cohorts, audit gates and run receipts."""
+
+from contextlib import contextmanager
+import shutil
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import numpy as np
+from PIL import Image
+import pytest
+import yaml
+
+from scripts import gan_screened as cli
+from gan_geometry import bottom_crop, read_boxes, write_boxes
+from gan_priority_review import FRAME_FIELDS
+from gan_v2_data import DOMAINS, write_csv
+from gan_v2_screening import COHORT, audit_clearance, dry_run, ingest_audit, prepare_dataset
+from make_synthetic_dataset import make_synthetic_dataset
+from src.scene_generation.storage import checksum, digest, publish, read_json, write_json
+
+
+@pytest.fixture
+def screened(tmp_path):
+    processed = tmp_path / "processed"
+    pool = processed / "serengeti" / "pool"
+    paths = dict(pool=pool, subset=tmp_path / "subset.csv", candidates=tmp_path / "candidates",
+                 dataset=tmp_path / "strict_dataset", results=tmp_path / "strict_results")
+    cfg = dict(paths=paths, seed=42, cycle_gan=dict(commit="fixture"))
+    specimens = [
+        ("train_day", "a", "A", "day"), ("train_day", "b", "A", "day"),
+        ("train_day", "dup", "A", "day"), ("train_day", "clipped", "A", "day"),
+        ("train_day", "unknown", "unknown", "day"), ("train_day", "invalid", "A", "day"),
+        ("train_day", "bad_size", "A", "day"),
+        ("train_night", "ir_a", "B", "night_ir"), ("train_night", "ir_b", "B", "night_ir"),
+        ("train_night", "color_a", "C", "night_color"), ("train_night", "color_b", "C", "night_color"),
+        ("train_night", "border", "B", "review_night"), ("train_night", "mixed_a", "M", "night_ir"),
+        ("train_night", "mixed_b", "M", "night_color"),
+        ("val_day", "val_a", "D", "day"), ("val_day", "val_b", "D", "day"),
+        ("val_night", "val_c", "E", "night_color"), ("val_night", "val_d", "E", "night_color"),
+        ("test_day", "test", "F", "day"),
+    ]
+    assets, subset, queues = {}, [], {domain: [] for domain in DOMAINS}
+    for i, (split, stem, camera, domain) in enumerate(specimens):
+        target = pool / split / "images" / f"{stem}.png"
+        label = pool / split / "labels" / f"{stem}.txt"
+        rng = np.random.default_rng(i)
+        if domain == "day":
+            samples = [(125, 140, 90), (60, 105, 130)]
+        elif domain == "night_color":
+            samples = [(12, 20, 6), (95, 65, 30)]
+        elif domain == "night_ir":
+            samples = [(12, 12, 12), (81, 81, 81)]
+        else:
+            samples = [(10, 10, 11), (81, 81, 82)]
+        mask = rng.integers(0, 2, (12, 16))
+        if stem == "mixed_a":
+            mask[:3] = 0
+        tiles = np.array(samples, dtype=np.uint8)[mask]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        image = Image.fromarray(tiles.repeat(6, axis=0).repeat(6, axis=1))
+        if stem == "bad_size":
+            image = image.resize((120, 72))
+        image.save(target)
+        y = .87 if stem == "clipped" else .5
+        write_boxes(label, [(i % 5, .5, y, .2, .2)])
+        if stem == "invalid":
+            label.write_text("9 .5 .5 .2 .2\n", encoding="utf-8")
+        phase, period = split.split("_")
+        subset.append(dict(split=phase, period=period, location=camera, file_name=target.name))
+        if phase == "train":
+            queues[domain].append(dict(split=split, filename=target.name))
+        assets[stem] = (target, label)
+    shutil.copyfile(assets["dup"][0], assets["test"][0])
+    write_csv(paths["subset"], subset, tuple(subset[0]))
+    for domain, rows in queues.items():
+        write_csv(paths["candidates"] / f"{domain}.csv", rows, ("split", "filename"))
+    # Explicit layout metadata allows the test to catch an unapproved size even when the layout name matches.
+    paths["camera_layouts"] = tmp_path / "layout.csv"
+    write_csv(paths["camera_layouts"], [dict(split=split, filename=f"{stem}.png", layout=camera)
+              for split, stem, camera, _ in specimens], ("split", "filename", "layout"))
+    approval = tmp_path / "reviewed" / "approvals"
+    witnesses = []
+    approved_frames = []
+    for split, stem, camera, domain in specimens:
+        if stem not in {"a", "ir_a", "color_a", "mixed_a", "val_a", "val_b", "val_c", "val_d"}:
+            continue
+        image, label = assets[stem]
+        fields = dict(split=split, filename=image.name, image_sha256=checksum(image), label_sha256=checksum(label))
+        witnesses.append({**fields, "layout": camera, "proposed_crop": .1})
+        if split.startswith("val_"):
+            approved_frames.append({**fields, "domain": domain, "reviewer": "Fixture observer", "annotations_complete": "yes"})
+    bundle = approval.parent / "review"
+    with publish(bundle, "fixture") as stage:
+        write_json(stage / "inventory.json", witnesses)
+    with publish(approval, "fixture") as stage:
+        write_json(stage / "review_receipt.json", {"bundle_sha256": checksum(bundle / "_complete.json")})
+        rules = {camera: dict(bottom_fraction=.1, reviewer="Fixture observer", evidence="Layout witness")
+                 for camera in ("A", "B", "C", "M", "D", "E")}
+        (stage / "crop_rules.yaml").write_text(yaml.safe_dump({"layouts": rules}), encoding="utf-8")
+        write_csv(stage / "illumination_review.csv", approved_frames, (*FRAME_FIELDS, "image_sha256", "label_sha256"))
+    return cfg, assets, approval, processed
+
+
+def run_screen(cfg, output, approval):
+    return dry_run(cfg, output, [approval], 4, cli.ROOT / "scripts/gan_screening_audit.html", {"commit": "fixture"})
+
+
+def test_screen_and_prepare_use_only_safe_train_rows(screened, tmp_path):
+    cfg, assets, approval, _ = screened
+    screen = tmp_path / "screen"
+    report = run_screen(cfg, screen, approval)
+    assert report["eligible_images"] == {"day": 2, "night_color": 2, "night_ir": 2}
+    assert report["balanced_pairs"]["color"]["human_verified_validation"] == 2
+    assert report["balanced_pairs"]["ir"]["human_verified_validation"] == 0
+    assert report["balanced_pairs"]["color"]["signed_train_before_duplicate_screen"] == 0
+    rows = {r["filename"]: r for r in read_json(screen / "decisions.json")}
+    assert rows["dup.png"]["duplicate_reference"] == "test_day/test.png"
+    assert rows["clipped.png"]["reason"] == "crop_clips_box"
+    assert rows["bad_size.png"]["reason"] == rows["unknown.png"]["reason"] == "unverified_camera_crop"
+    assert rows["invalid.png"]["reason"] == "invalid_label"
+    assert rows["border.png"]["reason"] == "ambiguous_illumination"
+    assert {rows[name]["reason"] for name in ("mixed_a.png", "mixed_b.png")} == {"mixed_style_layout"}
+    audit = read_json(screen / "targeted_audit/sample.json")
+    assert {card["stratum"] for card in audit} == {"accepted", "rejected", "borderline"}
+    assert all(card["filename"] != "test.png" and not card["filename"].startswith("val_") for card in audit)
+    assert cli.validation_config(cfg, screen, tmp_path / "outputs", "color", 2)["verified_review_only"]
+    with pytest.raises(ValueError, match="supports 0 pairs"):
+        cli.validation_config(cfg, screen, tmp_path / "outputs", "ir", 2)
+    target = tmp_path / "dataset"
+    assert prepare_dataset(cfg, screen, "color", 8, target) == 2
+    manifest = read_json(target / "manifest.json")
+    assert {row["domain"] for row in manifest} == {"day", "night_color"}
+    for row in manifest:
+        assert row["cohort"] == COHORT and "reviewer" not in row and "annotations_complete" not in row
+        assert read_boxes(target / row["label"], 5)[0] == pytest.approx(row["projected_boxes"][0])
+        with Image.open(target / row["image"]) as image:
+            assert image.size == (96, 65)
+    with pytest.raises(FileExistsError):
+        prepare_dataset(cfg, screen, "color", 8, target)
+    assets["test"][0].write_bytes(assets["a"][0].read_bytes())
+    with pytest.raises(ValueError, match="changed since duplicate screening"):
+        prepare_dataset(cfg, screen, "color", 8, tmp_path / "new_dataset")
+
+
+def test_stale_human_approval_cannot_mark_reference_verified(screened, tmp_path):
+    cfg, assets, approval, _ = screened
+    write_boxes(assets["val_a"][1], [(2, .5, .5, .2, .2)])
+    report = run_screen(cfg, tmp_path / "screen", approval)
+    assert report["balanced_pairs"]["color"]["human_verified_validation"] == 1
+    assert report["ignored_review_records"]["unbound_frame_decision"] == 1
+
+
+def test_audit_is_bound_to_the_cohort_and_adverse_findings_block_training(screened, tmp_path):
+    cfg, _, approval, _ = screened
+    dry = tmp_path / "screen"
+    run_screen(cfg, dry, approval)
+    cards = read_json(dry / "targeted_audit/sample.json")
+    selected = [dict(id=row["id"], illumination="pass", annotations="pass", crop="pass") for row in cards
+                if row["stratum"] == "accepted" and row["audit_domain"] in {"day", "night_color"}]
+    decisions = tmp_path / "observations.json"
+    write_json(decisions, dict(reviewer="Fixture observer", observations=selected))
+    ok = tmp_path / "audit"
+    ingest_audit(dry, decisions, ok)
+    assert audit_clearance(dry, ok, "color")
+    with pytest.raises(ValueError, match="pending or adverse"):
+        audit_clearance(dry, ok, "ir")
+    selected[0]["annotations"] = "fail"
+    write_json(decisions, dict(reviewer="Fixture observer", observations=selected))
+    adverse = tmp_path / "audit_failure"
+    ingest_audit(dry, decisions, adverse)
+    with pytest.raises(ValueError, match="pending or adverse"):
+        audit_clearance(dry, adverse, "color")
+
+
+def test_screened_detector_export_requires_explicit_animal_and_box_approval(screened, tmp_path):
+    _, assets, _, processed = screened
+    image, label = assets["a"]
+    folder = tmp_path / "translation"
+    translated = folder / "fake" / "sample.png"
+    translated.parent.mkdir(parents=True)
+    shutil.copyfile(image, translated)
+    geometry = bottom_crop((96, 72), 0)
+    write_boxes(folder / "labels" / "sample.txt", read_boxes(label, 5))
+    row = dict(split="train_day", generated_name=translated.name, source_image=str(image), source_label=str(label),
+               cohort=COHORT, output_size=[96, 72], geometry=geometry.as_dict(), input_label="labels/sample.txt",
+               sha256=checksum(translated), source_sha256=checksum(image), source_label_sha256=checksum(label),
+               label_sha256=checksum(folder / "labels" / "sample.txt"), parent_checkpoint_sha256=digest("fixture checkpoint"))
+    row["review_token"] = digest(row)
+    manifest = folder / "manifest.json"
+    write_json(manifest, [row])
+    review = folder / "review.csv"
+    decision = dict(generated_name=translated.name, decision="accept", reviewer="Fixture observer",
+                    sha256=checksum(translated), review_token=row["review_token"])
+    cfg = {"_root": tmp_path, "_paths": {"processed": processed}}
+    write_csv(review, [decision], tuple(decision))
+    with pytest.raises(ValueError, match="explicit animal, box and annotation approval"):
+        make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)
+    decision.update(animal_preserved="yes", boxes_align="yes", annotations_complete="yes")
+    write_csv(review, [decision], tuple(decision))
+    assert make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)["used"] == 1
+
+
+def test_checkpoint_registry_can_resume_without_overwriting_verified_files(tmp_path):
+    run = tmp_path / "v2_color_full"
+    (run / "data").mkdir(parents=True)
+    write_json(run / "data" / "plan.json", {"cohort": COHORT})
+    model = run / "checkpoints" / run.name
+    model.mkdir(parents=True)
+    for network in cli.NETWORKS:
+        with ZipFile(model / f"5_net_{network}.pth", "w") as path:
+            path.writestr("state", "fixture bytes")
+    (model / "10_net_G_A.pth").write_bytes(b"partial checkpoint")
+    cli.checkpoint_registry(run, 10, 5)
+    assert (run / "checkpoint-receipts/5/checkpoint.json").is_file()
+    assert not (run / "checkpoint-receipts/10").exists()
+    cli.checkpoint_registry(run, 10, 5)
+    (model / "5_net_G_A.pth").write_bytes(b"changed checkpoint bytes")
+    with pytest.raises(ValueError, match="Checksum changed"):
+        cli.checkpoint_registry(run, 10, 5)
+
+
+def test_projection_uses_measured_two_epoch_throughput():
+    estimate = cli.benchmark_estimate(42, 200, 1600, 50)
+    assert estimate["completed_steps"] == 400
+    assert estimate["steps_per_second"] == pytest.approx(400 / 42)
+    assert estimate["projected_training_seconds"] == 8400
+
+
+def test_benchmark_and_larger_stage_bind_artifacts_and_reuse_completion(screened, tmp_path, monkeypatch):
+    cfg, _, approval, _ = screened
+    cfg["paths"]["v1_checkpoints"] = tmp_path / "v1"
+    cfg["paths"]["v1_checkpoints"].mkdir()
+    (cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth").write_bytes(b"historical V1")
+    study = tmp_path / "experiment"
+    dry = study / "cpu_screen"
+    run_screen(cfg, dry, approval)
+    prepare_dataset(cfg, dry, "color", 2, study / "datasets/color/version")
+    cards = read_json(dry / "targeted_audit/sample.json")
+    observations = tmp_path / "decisions.json"
+    write_json(observations, dict(reviewer="Fixture observer", observations=[
+        dict(id=row["id"], illumination="pass", annotations="pass", crop="pass") for row in cards
+        if row["stratum"] == "accepted" and row["audit_domain"] in {"day", "night_color"}]))
+    ingest_audit(dry, observations, study / "audits/checked")
+
+    @contextmanager
+    def fake_guard(stage, logs):
+        attempt = logs / stage
+        attempt.mkdir(parents=True)
+        yield attempt
+
+    calls = []
+
+    def fake_train(options, style, mode):
+        plan = options["cycle_gan"]
+        schedule, every = plan[f"{mode}_epochs"], plan["save_every"]
+        calls.append((style, mode, schedule, every))
+        assert plan["screened_provenance"]
+        run = options["paths"]["results"] / "runs" / f"v2_{style}_{mode}"
+        model = run / "checkpoints" / run.name
+        model.mkdir(parents=True)
+        (run / "data").mkdir()
+        (run / "training.log").write_text("Fake trainer\n", encoding="utf-8")
+        write_json(run / "data/plan.json", {"cohort": COHORT})
+        write_json(run / "data/selection.json", {"A": [1, 2], "B": [3, 4]})
+        for epoch in range(every, sum(schedule) + 1, every):
+            for network in cli.NETWORKS:
+                with ZipFile(model / f"{epoch}_net_{network}.pth", "w") as path:
+                    path.writestr("state", f"{epoch}:{network}")
+
+    monkeypatch.setattr(cli, "guarded", fake_guard)
+    monkeypatch.setattr(cli, "train", fake_train)
+    common = dict(style="color", dataset_id="version", audit_id="checked", limit=2, v1_init=False)
+    version = {"config_sha256": "fixture", "code_sha256": {}}
+    benchmark = SimpleNamespace(**common, stage="benchmark", run_id="bench", target_limit=2, target_epochs=10)
+    cli.training(cfg, benchmark, study, dry, version)
+    full = SimpleNamespace(**common, stage="train", run_id="larger", benchmark_id="bench", epochs=(5, 5), count=2)
+    cli.training(cfg, full, study, dry, version)
+    cli.training(cfg, full, study, dry, version)
+    assert calls == [("color", "pilot", (1, 1), 1), ("color", "full", (5, 5), 5)]
+    latest = study / "training/larger"
+    assert read_json(latest / "recipe/run.json")["validation_count"] == 2
+    assert cli.model_checkpoint(latest, "color", 5)[-1].name == "5_net_G_A.pth"

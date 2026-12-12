@@ -39,13 +39,14 @@ TABLES = {
     "dataset_distribution": "prepared dataset experiment seed profile split fingerprint dimension label count source",
     "prepared_synthetic": "prepared dataset experiment seed profile kind dimension label count source",
     "handoff_validation": "handoff status dataset metric value source",
-    "gan_checkpoints": ("run model epoch style samples_per_domain seed fid kid_mean kid_std kid_subset_size "
+    "gan_checkpoints": ("run model cohort reference_cohort epoch style samples_per_domain seed fid kid_mean kid_std kid_subset_size "
                         "kid_subsets small_sample_fid mean_grayscale_ssim feature_extractor weights_sha256 "
                         "input_resize feature_resize software comparison_group source_inventory "
                         "reference_inventory generated_geometry checkpoint_sha256 inference_source release_source sample_manifest source"),
     "gan_loss": "run epoch iteration segment metric value source",
-    "gan_benchmarks": "run style device epochs elapsed_seconds day_images night_images steps_per_epoch plan_sha256 source plan_source",
-    "gan_dataset_distribution": "prepared domain measure category count source",
+    "gan_benchmarks": ("run cohort style device epochs elapsed_seconds day_images night_images steps_per_epoch "
+                       "completed_steps steps_per_second target_steps_per_epoch target_epochs projected_training_seconds plan_sha256 source plan_source"),
+    "gan_dataset_distribution": "prepared cohort domain measure category count source",
     "gan_human_preservation": ("run model cohort validation_images reviewed pending animal_preserved boxes_aligned "
                                "both_pass evaluation inference decisions_sha256 source"),
     "scene_comparison": "run version cohort dimension metric value source",
@@ -381,8 +382,25 @@ GAN_LOSS = re.compile(r"([\w]+):\s*([-+\d.eE]+)")
 
 def collect_gan(evidence, results, extra):
     roots = sorted({path.resolve() for path in (
-        results / "gan_v2", *results.glob("gan_deadline/*/v2/*/results"), *extra) if path.is_dir()})
+        results / "gan_v2", *results.glob("gan_deadline/*/v2/*/results"),
+        *results.glob("gan_auto/*/training/*/results"), *extra) if path.is_dir()})
     evidence.roots["gan"] = list(map(str, roots))
+    for marker in sorted(results.glob("gan_auto/*/cpu_screen/_complete.json")):
+        try:
+            screening = marker.parent
+            summary = evidence.published(screening, "summary.json")
+            cohort = summary["cohort"]
+            if cohort != "automatically_screened":
+                raise ValueError("Unexpected GAN screening cohort")
+            datasets = screening.parent.glob("datasets/*/*/_complete.json")
+            for stage in (screening, *(path.parent for path in sorted(datasets))):
+                data = evidence.published_bytes(stage, "statistics.csv")
+                for stat in csv.DictReader(data.decode("utf-8-sig").splitlines()):
+                    evidence.add("gan_dataset_distribution", prepared=str(stage), cohort=cohort, domain=stat["domain"],
+                                 measure=stat["measure"], category=stat["category"], count=number(stat["count"]),
+                                 source=str(stage / "statistics.csv"))
+        except ARTIFACT_ERRORS as exc:
+            evidence.issue(marker, exc)
     for root in roots:
         prepared = root.parent / "dataset"
         if root.name == "results" and (prepared / "_complete.json").is_file():
@@ -484,7 +502,13 @@ def collect_gan_metrics(evidence, root, stage):
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(release, exc)
     fields = ("seed", "fid", "kid_mean", "kid_std", "kid_subset_size", "kid_subsets", "mean_grayscale_ssim")
-    evidence.add("gan_checkpoints", run=str(root), model=model, epoch=int(epoch), style=style,
+    cohorts = {}
+    if (root / "validation-protocol" / "_complete.json").is_file():
+        receipt = evidence.published(root / "validation-protocol", "protocol.json")
+        if receipt["cohort"] == "automatically_screened":
+            cohorts = dict(cohort="historical_v1" if model.startswith("v1_") else receipt["cohort"],
+                           reference_cohort=receipt["reference_cohort"])
+    evidence.add("gan_checkpoints", run=str(root), model=model, epoch=int(epoch), style=style, **cohorts,
                  samples_per_domain=count, **{key: number(row.get(key)) for key in fields},
                  **{key: row.get(key) for key in ("small_sample_fid", "feature_extractor", "weights_sha256",
                                                    "input_resize", "feature_resize")},

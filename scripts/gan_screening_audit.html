@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CycleGAN V2 screening audit</title>
+<style>
+  body { margin: 2rem auto; padding: 0 1rem; max-width: 85rem; font: 16px system-ui; color: #183029; background: #f4f6f1; }
+  label, button, select, input, textarea { font: inherit; }
+  button, select, input, textarea { padding: .35rem; }
+  #toolbar, #nav, #checks { display: flex; gap: .9rem; align-items: center; flex-wrap: wrap; margin: 1rem 0; }
+  #frames { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: .65rem; }
+  figure { margin: 0; }
+  img { width: 100%; background: #d8ddd5; }
+  textarea { display: block; width: min(42rem, 95%); min-height: 4rem; }
+  details { margin: 1rem 0; }
+</style>
+<h1>CycleGAN V2 screening audit</h1>
+<p>Inspect visible animals, recorded boxes, illumination and bottom crop. For rejected frames, mark <em>Pass</em> if the image itself meets that criterion. Use <em>Not observable</em> when the evidence is missing. Observations do not approve frames or translations.</p>
+<div id="toolbar">
+  <label>Observer <input id="reviewer" autocomplete="name"></label>
+  <button id="download">Download observations</button>
+  <label>Open saved observations <input type="file" id="upload" accept="application/json,.json"></label>
+</div>
+<div id="nav">
+  <label>Stratum <select id="status"><option value="">All</option><option>accepted</option><option>borderline</option><option>rejected</option></select></label>
+  <label>Domain <select id="domain"><option value="">All</option></select></label>
+  <button id="back">Previous</button><button id="next">Next</button>
+  <output id="progress" aria-live="polite"></output>
+</div>
+<main id="card" hidden>
+  <h2 id="name"></h2>
+  <p id="context"></p>
+  <div id="frames"></div>
+  <details><summary>Illumination measurements</summary><pre id="metrics"></pre></details>
+  <div id="checks"></div>
+  <label>Notes <textarea id="notes"></textarea></label>
+</main>
+<script id="data" type="application/json">__AUDIT_DATA__</script>
+<script>
+  const $ = id => document.getElementById(id);
+  const cards = JSON.parse($("data").textContent);
+  const checks = {illumination: "Expected illumination", annotations: "All targets labelled", crop: "Safe crop and boxes"};
+  const choices = {"": "Pending", pass: "Pass", fail: "Fail", uncertain: "Uncertain", not_observable: "Not observable"};
+  const entries = new Map();
+  let visible = cards, index = 0;
+  for (const domain of [...new Set(cards.map(card => card.audit_domain))].sort()) {
+    $("domain").add(new Option(domain, domain));
+  }
+  for (const [key, title] of Object.entries(checks)) {
+    const label = document.createElement("label"), select = document.createElement("select");
+    select.id = key;
+    for (const [value, text] of Object.entries(choices)) select.add(new Option(text, value));
+    label.append(`${title} `, select);
+    $("checks").append(label);
+    select.addEventListener("change", save);
+  }
+  function render() {
+    const card = visible[index];
+    $("progress").textContent = `${card ? index + 1 : 0} of ${visible.length} · ${[...entries.values()].filter(complete).length} of ${cards.length} observed`;
+    $("card").hidden = !card;
+    $("back").disabled = index === 0;
+    $("next").disabled = index + 1 >= visible.length;
+    if (!card) return;
+    $("name").textContent = card.filename;
+    $("context").textContent = [card.stratum, card.audit_domain, card.location, card.layout, card.reason, ...card.flags].filter(Boolean).join(" · ");
+    $("metrics").textContent = JSON.stringify(card.features, null, 2);
+    $("frames").replaceChildren();
+    for (const [kind, url] of Object.entries(card.previews)) {
+      const figure = document.createElement("figure"), image = document.createElement("img"), caption = document.createElement("figcaption");
+      image.src = url;
+      image.alt = kind;
+      caption.textContent = {original: "Original", boxes: "Source boxes", crop: "Cropped with projected boxes"}[kind];
+      figure.append(image, caption);
+      $("frames").append(figure);
+    }
+    const row = entries.get(card.id) || {};
+    for (const key of Object.keys(checks)) $(key).value = row[key] || "";
+    $("notes").value = row.notes || "";
+  }
+  function complete(row) { return Object.keys(checks).every(key => Boolean(row[key])); }
+  function save() {
+    const card = visible[index];
+    if (!card) return;
+    const old = entries.get(card.id);
+    const row = {id: card.id, notes: $("notes").value};
+    for (const key of Object.keys(checks)) row[key] = $(key).value;
+    if (!old || JSON.stringify(old) !== JSON.stringify(row)) entries.set(card.id, row);
+    $("progress").textContent = `${index + 1} of ${visible.length} · ${[...entries.values()].filter(complete).length} of ${cards.length} observed`;
+  }
+  function filter() {
+    visible = cards.filter(card => (!$("status").value || card.stratum === $("status").value) && (!$("domain").value || card.audit_domain === $("domain").value));
+    index = 0;
+    render();
+  }
+  $("notes").addEventListener("input", save);
+  $("status").addEventListener("change", filter);
+  $("domain").addEventListener("change", filter);
+  $("back").onclick = () => { index--; render(); };
+  $("next").onclick = () => { index++; render(); };
+  $("upload").onchange = async event => {
+    try {
+      const value = JSON.parse(await event.target.files[0].text());
+      const known = new Set(cards.map(card => card.id));
+      if (!value.observations.every(row => known.has(row.id))) throw new Error("Observations belong to a different audit bundle");
+      $("reviewer").value = value.reviewer;
+      for (const row of value.observations) entries.set(row.id, row);
+      render();
+    } catch (error) { alert(error.message); }
+  };
+  $("download").onclick = () => {
+    const reviewer = $("reviewer").value.trim(), observations = [...entries.values()].filter(complete);
+    if (!reviewer || !observations.length) return alert("Enter your name and complete at least one observation.");
+    const url = URL.createObjectURL(new Blob([JSON.stringify({reviewer, observations}, null, 2)], {type: "application/json"}));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "screening-observations.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  render();
+</script>
+</html>

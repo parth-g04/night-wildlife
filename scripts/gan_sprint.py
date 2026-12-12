@@ -109,6 +109,8 @@ def evaluate_pilot(cfg, epoch, count, compare_v1, style="ir", mode="pilot", matc
     run = results / "runs" / name
     if not checkpoint_complete(run / "checkpoints" / name, epoch):
         raise FileNotFoundError(f"Complete V2 {style} epoch {epoch} required under {run}")
+    if read_json(run / "data" / "plan.json").get("cohort") == "automatically_screened":
+        raise ValueError("Use gan_screened.py to evaluate the automatically screened cohort")
     admission("cuda:0")
     pool = pool_index(cfg)
     entries = ranked_validation(cfg, pool)

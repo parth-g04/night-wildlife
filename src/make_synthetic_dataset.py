@@ -55,6 +55,12 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
                 or row["decision"] not in {"accept", "reject"} or not (row["reviewer"] or "").strip()):
             raise ValueError(f"Invalid or duplicate preservation decision: {row}")
         item = mapping[name.casefold()]
+        if item.get("cohort") == "automatically_screened" and row["decision"] == "accept":
+            checks = ("animal_preserved", "boxes_align", "annotations_complete")
+            bindings = ("review_token", "sha256", "source_sha256", "source_label_sha256", "label_sha256",
+                        "parent_checkpoint_sha256")
+            if any(not item.get(field) for field in bindings) or any(row.get(check) != "yes" for check in checks):
+                raise ValueError(f"Screened translation needs explicit animal, box and annotation approval: {name}")
         if "review_token" in item:
             binding = digest({key: value for key, value in item.items() if key != "review_token"})
             if row.get("review_token") != binding or item["review_token"] != binding:

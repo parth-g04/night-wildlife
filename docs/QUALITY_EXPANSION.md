@@ -4,6 +4,8 @@ Run from the existing Linux DGX checkout after active GPU work has finished. Thi
 
 Record each new run and retain completed and failed attempts using the [research artifact retention guide](RESEARCH_RETENTION.md).
 
+The [automatically screened GAN V2 runbook](GAN_V2_AUTOMATED_SCREENING.md) covers the separate cohort, CPU inventory, targeted audit, throughput benchmark and unattended training. The steps below continue to use the strict human-verified reference.
+
 ## 1. Build review inventory while the GPU is occupied
 
 The scalable shortlist uses the existing Serengeti pool, candidate CSVs, camera-layout overrides, and explicit layout crop and frame annotation decisions. The review budget is a target, never an eligibility claim. A layout decision applies to crop geometry only. Inspect the layout montage before approving the suggested crop or a zero crop. Split a mixed-framing layout using the existing `camera_layouts` CSV, then generate a fresh review version. The offline frame page shows box overlays and flags uncertain illumination, risky crops and small or edge-adjacent animals. Reviewers check every accepted frame and its boxes, including missing annotations the automatic checks cannot identify. No frame becomes approved by association with its camera.
