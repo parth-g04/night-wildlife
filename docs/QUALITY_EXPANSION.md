@@ -2,6 +2,8 @@
 
 Run from the existing Linux DGX checkout after active GPU work has finished. This runbook generates fresh publications. Existing feasibility runs, reviewed scene exports, and detector results remain available. Use validation to rank candidates. The commands below never launch held-out test inference.
 
+Record each new run and retain completed and failed attempts using the [research artifact retention guide](RESEARCH_RETENTION.md).
+
 ## 1. Build review inventory while the GPU is occupied
 
 The scalable shortlist uses the existing Serengeti pool, candidate CSVs, camera-layout overrides, and explicit layout crop and frame annotation decisions. The review budget is a target, never an eligibility claim. A layout decision applies to crop geometry only. Inspect the layout montage before approving the suggested crop or a zero crop. Split a mixed-framing layout using the existing `camera_layouts` CSV, then generate a fresh review version. The offline frame page shows box overlays and flags uncertain illumination, risky crops and small or edge-adjacent animals. Reviewers check every accepted frame and its boxes, including missing annotations the automatic checks cannot identify. No frame becomes approved by association with its camera.

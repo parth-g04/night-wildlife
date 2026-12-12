@@ -1,5 +1,7 @@
 # Submission evidence and nighttime quality
 
+Use the [research artifact retention guide](RESEARCH_RETENTION.md) to preserve the source records for future historical reporting.
+
 ## DGX report collection
 
 Run from the DGX checkout once it contains this commit. This uses Matplotlib from the existing project environment and requires only CPU access. The collector reads completed artifacts, checks the source file hashes recorded in their completion markers, and publishes a new bundle atomically. GAN and C_V1 handoff receipts currently carry signatures without per-file hashes. Their exact input bytes are hashed in the evidence manifest and labeled accordingly.
