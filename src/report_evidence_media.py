@@ -55,11 +55,16 @@ def detector_samples(evidence, run, stage, mode):
 
 def collect_samples(evidence):
     for root in map(Path, evidence.roots.get("gan", ())):
-        for pattern in ("compare_v1/*/contact.png", "validation/*/*/contact.png", "evaluation/*/*/preservation.png"):
-            for path in sorted(root.glob(pattern)):
-                stage = path.parent
+        for layout, patterns in (
+            ("compare_v1*/*", ("contact*.png",)),
+            ("validation/*/*", ("contact*.png",)),
+            ("evaluation/*/*", ("preservation*.png", "inspect_low_structure*.png")),
+            ("matched_grids/*/*", ("comparison*.png",)),
+        ):
+            for stage in sorted(root.glob(layout)):
                 scope = stage.relative_to(root).as_posix()
-                select(evidence, stage, path.name, "gan_examples", root, scope, scope, signature_only=True)
+                for pattern in patterns:
+                    select(evidence, stage, pattern, "gan_examples", root, scope, scope, signature_only=True)
     for root in map(Path, evidence.roots.get("scene", ())):
         for stage, pattern, kind, label in (
             ("review-masks", "sheet_*.jpg", "sam_v1_examples", "V1 SAM mask review"),

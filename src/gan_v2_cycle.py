@@ -122,7 +122,8 @@ def train(cfg, style="ir", mode="pilot"):
     dataset = paths["dataset"]
     if not (dataset / "_complete.json").is_file():
         raise FileNotFoundError(f"Run prepare with approved rules first: {dataset}")
-    manifest = verify_prepared(dataset, required=("day", f"night_{style}") if mode == "pilot" else None)
+    manifest = verify_prepared(dataset, required=("day", f"night_{style}")
+                               if mode == "pilot" or options.get("balanced_limit") else None)
     pool = pool_index(cfg)
     for row in manifest:
         source = pool.get((row["split"], row["filename"]))
@@ -139,10 +140,14 @@ def train(cfg, style="ir", mode="pilot"):
     if min(constant, decay, every) < 1 or total % every or not 0 <= workers <= 2 or not 0 < lr < 1:
         raise ValueError("Invalid CycleGAN schedule, checkpoint frequency, workers, or learning rate")
     by_side = {}
+    balanced_limit = options.get("balanced_limit")
+    if balanced_limit:
+        balanced_limit = min(balanced_limit, *(sum(row["domain"] == domain for row in manifest)
+                                               for domain in ("day", f"night_{style}")))
     for side, domain in (("A", "day"), ("B", f"night_{style}")):
         rows = [row for row in manifest if row["domain"] == domain]
-        limit = int(options.get("pilot_limit", 1000)) if mode == "pilot" else len(rows)
-        by_side[side] = diverse_sample(rows, limit, seed)
+        limit = balanced_limit or (int(options.get("pilot_limit", 1000)) if mode == "pilot" else len(rows))
+        by_side[side] = diverse_sample(rows, limit, seed, rank_all=bool(balanced_limit))
     log("training_selection", style=style, epochs=total, day=len(by_side["A"]),
         night=len(by_side["B"]), steps_per_epoch=max(map(len, by_side.values())))
     name = f"v2_{style}_{mode}"
@@ -150,6 +155,12 @@ def train(cfg, style="ir", mode="pilot"):
     data = run / "data"
     checkpoints = run / "checkpoints"
     model = checkpoints / name
+    initial = {}
+    if epoch := options.get("v1_init_epoch"):
+        source_root = paths["v1_checkpoints"]
+        if not checkpoint_complete(source_root, epoch):
+            raise ValueError(f"V1 initialization needs all four intact epoch-{epoch} network files")
+        initial = {network: source_root / f"{epoch}_net_{network}.pth" for network in NETWORKS}
     require_cuda()
     upstream_dir(cfg)
     run.mkdir(parents=True, exist_ok=True)
@@ -162,6 +173,8 @@ def train(cfg, style="ir", mode="pilot"):
         plan = dict(commit=options["commit"], seed=seed, size=size, constant_epochs=constant,
                     decay_epochs=decay, save_every=every, workers=workers, learning_rate=lr,
                     dataset=str(dataset), style=style, mode=mode)
+        if initial:
+            plan["v1_initialization"] = {key: {"path": str(path), "sha256": sha256(path)} for key, path in initial.items()}
         signature = digest([2, plan, by_side, fingerprint(assets)])
         if not reusable(data, signature):
             if model.exists():
@@ -191,6 +204,16 @@ def train(cfg, style="ir", mode="pilot"):
                 "--checkpoints_dir", checkpoints, "--name", name, "--no_html"]
         if previous:
             args.extend(("--continue_train", "--epoch", previous, "--epoch_count", previous+1))
+        elif initial:
+            model.mkdir(parents=True, exist_ok=True)
+            for key, source in initial.items():
+                target = model / f"v1init_net_{key}.pth"
+                if not target.exists():
+                    with source.open("rb") as original, target.open("xb") as copied:
+                        shutil.copyfileobj(original, copied)
+                if sha256(target) != plan["v1_initialization"][key]["sha256"]:
+                    raise ValueError(f"V1 initialization staging failed: {target}")
+            args.extend(("--continue_train", "--epoch", "v1init", "--epoch_count", 1))
         upstream_run(cfg, "train.py", args, run / "training.log", seed+previous, lock_fd=lock.fileno())
         if not checkpoint_complete(model, total):
             raise RuntimeError(f"Final checkpoint set is missing or damaged: {model}, epoch {total}")
@@ -203,11 +226,30 @@ def ranked_validation(cfg, pool):
         review = reviewed_illumination(cfg, pool)
         rows = [entry for entry in rows if review.get(entry.key) == "day"]
     rows = list(eligible_layouts(cfg, pool, rows))
-    random.Random(cfg["seed"]).shuffle(rows)
+    rows = rank_validation_locations(cfg, rows)
     limit = int(cfg["cycle_gan"].get("validation_limit", 0))
     if limit < 0 or not rows:
         raise ValueError("Validation needs val_day images and a nonnegative limit")
     return rows[:limit] if limit else rows
+
+
+def rank_validation_locations(cfg, rows):
+    rows = list(rows)
+    rng = random.Random(cfg["seed"])
+    rng.shuffle(rows)
+    if not cfg.get("balanced_validation"):
+        return rows
+    sites = defaultdict(deque)
+    for entry in rows:
+        sites[entry.location].append(entry)
+    active = deque(sites.values())
+    ranked = []
+    while active:
+        queue = active.popleft()
+        ranked.append(queue.popleft())
+        if queue:
+            active.append(queue)
+    return ranked
 
 
 def eligible_layouts(cfg, pool, rows):

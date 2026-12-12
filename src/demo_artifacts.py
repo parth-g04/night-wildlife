@@ -32,6 +32,7 @@ class Paths:
     gan_checkpoint: Path
     cyclegan: Path
     gan_v2_release: Path | None = None
+    gan_v2_releases: tuple = ()
 
 
 def configured_paths():
@@ -50,6 +51,8 @@ def configured_paths():
                                           str(results / "gan_checkpoints/serengeti_cyclegan_full/40_net_G_A.pth"))),
         cyclegan=local_path(env.get("NIGHTWILDLIFE_CYCLEGAN", "external/cyclegan")),
         gan_v2_release=local_path(env["NIGHTWILDLIFE_GAN_V2_RELEASE"]) if env.get("NIGHTWILDLIFE_GAN_V2_RELEASE") else None,
+        gan_v2_releases=tuple((style, local_path(env[key])) for style, key in
+                              (("color", "NIGHTWILDLIFE_GAN_V2_COLOR"), ("ir", "NIGHTWILDLIFE_GAN_V2_IR")) if env.get(key)),
     )
 
 
@@ -164,7 +167,8 @@ def read_gan_v2_release(release):
     run = release.parent.parent
     style, epoch, size = record["style"], record["epoch"], record["size"]
     if (release.parent.name != "checkpoint-publications" or record["version"] != "v2" or record["direction"] != "AtoB"
-            or style not in {"ir", "color"} or run.name != f"v2_{style}_pilot" or type(epoch) is not int or epoch < 1
+            or style not in {"ir", "color"} or run.name not in {f"v2_{style}_pilot", f"v2_{style}_full"}
+            or type(epoch) is not int or epoch < 1
             or type(size) is not int or size < 32 or size % 4):
         raise ValueError("Invalid published V2 generator")
     epoch_text, sep, sample_count = release.name.partition("_n")
@@ -189,7 +193,7 @@ def read_gan_v2_release(release):
             or validation["model"] != run.name or int(validation["epoch"]) != epoch
             or validation["samples_per_domain"] != int(sample_count)):
         raise ValueError("V2 checkpoint, training and validation identities disagree")
-    return {**record, "checkpoint": checkpoint}
+    return {**record, "checkpoint": checkpoint, "initialization": "V1 initialized" if training.get("v1_initialization") else "fresh V2"}
 
 
 def read_detector_run(root, folder):

@@ -46,6 +46,18 @@ def png(image):
     return stream.getvalue()
 
 
+def aspect_restored(data, size):
+    """Undo square presentation scaling without changing the native model output."""
+    with Image.open(BytesIO(data)) as image:
+        return png(image.convert("RGB").resize(size, Image.Resampling.BICUBIC))
+
+
+def detection_document(run, size, confidence, labels):
+    return json.dumps({"checkpoint_sha256": run.checkpoint_hash, "experiment": run.experiment,
+                       "detector": run.detector, "size": list(size), "minimum_confidence": confidence,
+                       "coordinates": "source-pixel XYXY", "detections": labels}, indent=2)
+
+
 def input_id(data):
     return sha256(data).hexdigest()
 

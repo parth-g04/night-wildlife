@@ -281,3 +281,16 @@ def test_dgx_pilot_defaults_and_training_histories(published, monkeypatch):
     training = next(table.value for table in app.dataframe if "Trainer evaluator" in table.value.columns)
     assert set(training["Detector"]) == {run.detector for run in runs}
     assert set(training["Validation fingerprint"]) == {"val-sha"}
+
+
+def test_quality_exports_keep_frame_shape_and_checkpoint_provenance():
+    import json
+
+    square = png_bytes((32, 32))
+    restored = demo_inference.aspect_restored(square, (41, 19))
+    with Image.open(io.BytesIO(restored)) as preview:
+        assert preview.size == (41, 19)
+    run = SimpleNamespace(checkpoint_hash="fixture", experiment="G", detector="yolov8m")
+    export = json.loads(demo_inference.detection_document(run, (41, 19), .3, []))
+    assert export["checkpoint_sha256"] == "fixture" and export["size"] == [41, 19]
+    assert export["detections"] == []

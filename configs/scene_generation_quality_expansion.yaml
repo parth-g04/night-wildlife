@@ -1,0 +1,50 @@
+base_config: configs/scene_generation_cross_dataset.yaml
+source_run: results/scene_generation/pilot_cross_v1
+output: results/scene_generation/quality_expansion
+seed: 42
+pilot: {target: 155, budget: 650}
+smoke: {target: 24, budget: 90}
+negative_fraction: 0.10
+max_animals: 2
+asset_quality:
+  min_side: 32
+  min_pixels: 320
+  max_border_run: 0.16
+  max_crop_edge_run: 0.50
+  elephant_max_crop_edge_run: 0.45
+  max_fragments: 0.07
+  max_holes: 0.12
+  min_fill: 0.14
+  max_fill: 0.92
+  min_sharpness: 2.0
+  min_contact_support: 0.07
+placement:
+  attempts: 24
+  ground_margin: 0.06
+  far_height: 0.075
+  near_height: 0.20
+  perspective_exponent: 1.2
+  jitter: 0.06
+  max_upscale: 1.35
+  min_dimensions: [15, 19]
+  max_height_fraction: 0.40
+  min_spacing: 0.08
+  max_overlap: 0.10
+  min_visibility: 0.90
+  max_ground_edge: 28
+appearance:
+  luma_strength: 0.80
+  channel_strength: 0.38
+  contrast_range: [0.85, 1.15]
+  gamma_range: [0.88, 1.12]
+  edge_radius_fraction: 0.012
+  shadow_strength: 0.07
+screening:
+  max_luma_delta: 45
+  warn_luma_delta: 24
+  warn_edge_delta: 34
+  near_duplicate_distance: 3
+  near_duplicate_mae: 2.0
+  max_asset_reuse: 4
+  max_background_reuse: 8
+  detector_quota: 100

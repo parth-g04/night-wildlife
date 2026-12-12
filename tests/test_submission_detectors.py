@@ -285,3 +285,13 @@ def test_resumed_a_evaluation_then_b_training_retries_idle_compute_process(tmp_p
     assert denial["stage"] == "train" and denial["status"] == "admission_denied"
     assert read_json(denial["resources"]) == gpu_resources("lingering")
     assert completion["status"] == "complete"
+
+
+def test_matched_night_control_requires_the_same_real_images_and_labels():
+    real = dict(id="camera1", kind="real", source_sha256="image-a", label_sha256="label-a")
+    synthetic = dict(id="rendered", kind="scenes", source_sha256="image-b", label_sha256="label-b")
+    submission.verify_night_control([real], [synthetic, real])
+    with pytest.raises(ValueError, match="different membership"):
+        submission.verify_night_control([{**real, "label_sha256": "different"}], [synthetic, real])
+    with pytest.raises(ValueError, match="different membership"):
+        submission.verify_night_control([real, synthetic], [synthetic, real])

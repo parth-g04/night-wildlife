@@ -19,7 +19,7 @@ from .scene_generation.storage import checksum, digest, publish, write_json
 DETECTOR_ID = "dataset experiment seed profile detector isolation"
 EVALUATION_ID = "stage mode protocol inventory validation_inventory comparison_group"
 REPORT_SUBSETS = ("all", "day", "dusk", "night")
-REPORT_ARMS = ("A", "B", "C_V1", "D", "E", "C_V2")
+REPORT_ARMS = ("A", "B", "C_V1", "D", "E", "C_V2", "N", "F", "G")
 REPORT_MODELS = ("yolov8m", "fasterrcnn_r50_fpn", "rtdetr_l")
 TABLES = {
     "detector_runs": f"run {DETECTOR_ID} configured_epochs training_stage_seconds checkpoint_sha256 prepared_sha256 source duration_source",
@@ -46,6 +46,8 @@ TABLES = {
     "gan_loss": "run epoch iteration segment metric value source",
     "gan_benchmarks": "run style device epochs elapsed_seconds day_images night_images steps_per_epoch plan_sha256 source plan_source",
     "gan_dataset_distribution": "prepared domain measure category count source",
+    "gan_human_preservation": ("run model cohort validation_images reviewed pending animal_preserved boxes_aligned "
+                               "both_pass evaluation inference decisions_sha256 source"),
     "scene_comparison": "run version cohort dimension metric value source",
     "scene_screening": "run scene status dimension metric value source",
     "scene_export_inventory": "run dimension label count source",
@@ -217,6 +219,10 @@ def collect_detector(evidence, run, locked_plan=None):
                 and locked_plan.get("profile", "pilot") == run.profile):
             design = f"matched replacement, {locked_plan['matched_synthetic']} synthetic images"
             plan_source = str(run.folder.parents[4] / "submission_plan.json")
+    if locked_plan and locked_plan.get("expanded_train_cap") and (
+            locked_plan["prepared"].get(run.experiment, {}).get("prepared_sha256") == run.prepared_hash):
+        design = f"expanded real training, cap {locked_plan['expanded_train_cap']}"
+        plan_source = str(run.folder.parents[4] / "submission_plan.json")
     faster = run.detector == "fasterrcnn_r50_fpn"
     evaluator = "Torchvision + COCO AP" if faster else "Ultralytics"
     try:
@@ -393,6 +399,14 @@ def collect_gan(evidence, results, extra):
                 collect_gan_metrics(evidence, root, marker.parent)
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(marker, exc)
+        for marker in sorted(root.glob("human_preservation/*/*/_complete.json")):
+            stage = marker.parent
+            try:
+                summary = evidence.published(stage, "summary.json", signature_only=True)
+                evidence.add("gan_human_preservation", run=str(root), model=stage.parent.name, cohort=stage.name,
+                             **summary, source=str(stage / "summary.json"))
+            except ARTIFACT_ERRORS as exc:
+                evidence.issue(stage, exc)
         for path in sorted(root.glob("runs/*/benchmark.json")):
             try:
                 payload = path.read_bytes()
@@ -429,7 +443,7 @@ def collect_gan_metrics(evidence, root, stage):
     if model != stage.parent.name:
         raise ValueError("GAN model and evaluation path disagree")
     styles = {"v1_mixed": "mixed", "v1_against_ir": "ir", "v2_ir_pilot": "ir", "v2_ir_full": "ir",
-              "v2_color_pilot": "color", "v2_color_full": "color"}
+              "v1_matched_ir": "ir", "v1_matched_color": "color", "v2_color_pilot": "color", "v2_color_full": "color"}
     style = styles.get(model)
     generated, reference = samples["generated"], samples["reference"]
     count = number(row.get("samples_per_domain"))
@@ -447,7 +461,9 @@ def collect_gan_metrics(evidence, root, stage):
     epoch = number(row.get("epoch"))
     if epoch is None or epoch < 1 or int(epoch) != epoch or stage.name.split("_", 1)[0] != str(int(epoch)):
         raise ValueError("GAN epoch and evaluation path disagree")
-    inference = root / ("compare_v1" if model.startswith("v1_") else f"validation/{model}") / str(int(epoch))
+    inference_name = (f"compare_v1_{style}_matched" if model.startswith("v1_matched_") else
+                      "compare_v1" if model.startswith("v1_") else f"validation/{model}")
+    inference = root / inference_name / str(int(epoch))
     provenance = {}
     if (inference / "_complete.json").is_file():
         try:

@@ -52,3 +52,6 @@ figures and tables from published DGX runs and review nighttime quality findings
 
 The [submission runbook](docs/SUBMISSION_DGX.md) covers matched 30-epoch detector
 runs, approved augmentation, and the validation-based freeze before final testing.
+
+The [quality expansion runbook](docs/QUALITY_EXPANSION.md) covers scalable offline
+review, larger CycleGAN training, matched detector follow-ups and scene quality.

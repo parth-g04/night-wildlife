@@ -24,8 +24,8 @@ from .detector_experiments.registry import verify_scene_stage
 from .scene_generation.storage import assert_file, checksum, digest, publish, read_json, safe_id, write_json
 
 
-MODELS = ("yolov8m", "fasterrcnn_r50_fpn")
-ARMS = ("A", "B", "C_V1", "D", "E", "E_REPLACE", "F", "G", "H", "C_V2", "I")
+MODELS = ("yolov8m", "fasterrcnn_r50_fpn", "rtdetr_l")
+ARMS = ("A", "B", "C_V1", "D", "E", "E_REPLACE", "F", "G", "H", "C_V2", "I", "N")
 EVAL_KEYS = ("score_floor", "match_iou", "nms_iou", "max_detections")
 SPLITS = ("train", "val", "test")
 GPU_ADMISSION_DENIAL = ("RuntimeError: GPU appears busy or telemetry is incomplete. "
@@ -58,6 +58,14 @@ def verify_inventory(actual, reference, *, match_train=False):
                    for key, value in reference["held_out_fingerprints"].items())
             or match_train and actual["held_out_fingerprints"] != reference["held_out_fingerprints"]):
         raise ValueError("Prepared membership, annotation protocol or held-out leakage fingerprints differ")
+
+
+def verify_night_control(control, augmented):
+    def membership(rows):
+        return sorted((row["id"], row["source_sha256"], row["label_sha256"]) for row in rows if row["kind"] == "real")
+
+    if any(row["kind"] != "real" for row in control) or membership(control) != membership(augmented):
+        raise ValueError("N and the real portion of F have different membership")
 
 
 def scene_export(path):
@@ -134,8 +142,20 @@ def configure(args):
     receipt = prepared_receipt(reference / "prepared")
     cfg["training"]["pilot"]["epochs"] = 30
     cfg["output"] = str(output)
+    if args.real_train_cap is not None:
+        if args.real_train_cap <= cfg["sampling"]["pilot_train"] or "N" in args.arms or args.match_prepared_root:
+            raise ValueError("An expanded train cap must exceed the pilot cap and use a separate non-matched plan")
+        cfg["sampling"]["pilot_train"] = args.real_train_cap
+    if "N" in args.arms:
+        if not args.match_prepared_root or args.arms != ["N"]:
+            raise ValueError("Night-only N requires the F preparation reference and a separate plan")
+        cfg["experiments"]["N"] = {"real": ["night"]}
     initial = {}
     for model in args.models:
+        if model == "rtdetr_l":
+            if not args.corrected_rtdetr_root:
+                raise ValueError("RT-DETR requires its corrected published D reference")
+            continue
         run = read_detector_run(baseline, reference / model)
         if run.settings.get("epochs") != 8 or run.isolation != "Leakage-screened":
             raise ValueError(f"Expected the original leakage-screened eight-epoch D pilot: {run.folder}")
@@ -177,10 +197,32 @@ def configure(args):
         if run.settings.get("epochs") != 30:
             raise ValueError("Corrected RT-DETR publication is not a 30-epoch run")
         read_evaluation(run, run.folder / "evaluate_validation")
+        if "rtdetr_l" in args.models:
+            configured = cfg["detectors"]["rtdetr_l"]
+            configured.update({key: run.settings[key] for key in ("family", "batch", "image_size", "learning_rate",
+                              "amp", "optimizer", "augmentation") if key in run.settings})
+            initial["rtdetr_l"] = read_json(run.folder / "training/_complete.json")["recipe"]["inputs"]["initial_sha256"]
+            assert_file(resolve_repo_path(configured["weights"]), initial["rtdetr_l"])
     plan = dict(reference=str(reference / "prepared"), reference_sha256=receipt["sha256"],
                 epochs=30, profile="pilot", dataset=args.dataset, seed=args.seed, models=initial, arms=list(dict.fromkeys(args.arms)),
                 output=str(output), matched_synthetic=args.matched_synthetic, scene_export=exported,
                 corrected_rtdetr_root=args.corrected_rtdetr_root)
+    if args.real_train_cap is not None:
+        plan["expanded_train_cap"] = args.real_train_cap
+    if args.match_prepared_root:
+        saved = resolve_repo_path(args.match_prepared_root)
+        plan["matched_preparations"] = {}
+        for arm in args.arms:
+            path = saved / args.dataset / ("F" if arm == "N" else arm) / f"seed_{args.seed}" / "pilot" / "prepared"
+            original = prepared_receipt(path)
+            verify_inventory(original, receipt)
+            original_composition = publication(path, "composition.json")
+            if arm != "N" and original_composition.get("arm") != cfg["experiments"][arm]:
+                raise ValueError(f"Configured arm differs from the published preparation for {arm}")
+            plan["matched_preparations"][arm] = dict(path=str(path), sha256=original["sha256"])
+        if "N" in args.arms:
+            f_path = Path(plan["matched_preparations"]["N"]["path"])
+            cfg["sampling"]["pilot_train"] = sum(row["kind"] == "real" for row in publication(f_path, "items.json")["train"])
     with target.open("x", encoding="utf-8") as file:
         yaml.safe_dump(cfg, file, sort_keys=False)
     plan_path = target.with_suffix(".plan.json")
@@ -343,13 +385,22 @@ def execute_plan(args):
             require_success([*scope, "--detector", next(iter(plan["models"])), "prepare"])
         stage = root / plan["dataset"] / arm / f"seed_{plan['seed']}" / "pilot" / "prepared"
         prepared = prepared_receipt(stage)
-        verify_inventory(prepared, reference, match_train=arm == "D")
+        verify_inventory(prepared, reference, match_train=arm == "D" and not plan.get("expanded_train_cap"))
+        if saved := plan.get("matched_preparations", {}).get(arm):
+            original = Path(saved["path"])
+            original_receipt = prepared_receipt(original)
+            if original_receipt["sha256"] != saved["sha256"]:
+                raise ValueError(f"Published reference preparation for {arm} changed")
+            if arm == "N":
+                verify_night_control(publication(stage, "items.json")["train"], publication(original, "items.json")["train"])
+            else:
+                verify_inventory(prepared, original_receipt, match_train=True)
         train = prepared["splits"]["train"]
         selected = prepared["eligibility"]["sampled_synthetic"]
         quota = plan["matched_synthetic"]
         if quota is not None and selected != (0 if arm == "A" else quota):
             raise ValueError(f"{arm} cannot meet the approved matched synthetic count: {selected} vs {quota}")
-        if arm != "A" and arm != "D" and selected <= 0:
+        if arm not in {"A", "D", "N"} and selected <= 0:
             raise ValueError(f"No eligible synthetic samples were prepared for {arm}")
         counts[arm] = dict(training_images=train["images"], synthetic_images=selected,
                            training_boxes=train["objects"], conditions=train["conditions"],
@@ -511,7 +562,9 @@ def main(argv=None):
     plan.add_argument("--dataset", default="serengeti")
     plan.add_argument("--seed", type=int, default=42)
     plan.add_argument("--arms", nargs="+", choices=ARMS, default=["D"])
-    plan.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS))
+    plan.add_argument("--models", nargs="+", choices=MODELS, default=list(MODELS[:2]))
+    plan.add_argument("--match-prepared-root", help="Require the same published membership for these arms")
+    plan.add_argument("--real-train-cap", type=int, help="Expand real training while keeping pilot validation/test membership")
     plan.add_argument("--scene-export")
     plan.add_argument("--c-v1-pool")
     plan.add_argument("--c-v2-pool")

@@ -3,15 +3,14 @@ from importlib.metadata import PackageNotFoundError, version
 from itertools import islice
 from math import isfinite
 from pathlib import Path
-import random
 
 import numpy as np
 from PIL import Image
 
-from gan_geometry import Geometry, images_in
+from gan_geometry import Geometry, images_in, read_boxes
 from gan_v2_audit import sheet
-from gan_v2_cycle import eligible_layouts, review_rows, source_rows
-from gan_v2_data import (build_directory, digest, fingerprint, layouts, log, pool_index,
+from gan_v2_cycle import eligible_layouts, rank_validation_locations, review_rows, source_rows
+from gan_v2_data import (CLASSES, build_directory, digest, fingerprint, layouts, log, pool_index, read_csv,
                          read_json, require_cuda, reusable, reviewed_illumination, write_csv, write_json)
 from make_synthetic_dataset import sha256
 
@@ -46,7 +45,7 @@ def select_evaluation(cfg, style, root, count, pool):
     nights.sort(key=lambda entry: entry.image.name)
     # The same reference sample and generated source ordering are used across
     # epochs for a fixed style, seed, and count.
-    random.Random(cfg["seed"]).shuffle(nights)
+    nights = rank_validation_locations(cfg, nights)
     available = min(len(rows), len(nights))
     count = available if count is None else count
     if count < 2 or count > available:
@@ -115,27 +114,76 @@ def calculate(cfg, generated, references, kid_size):
                 kid_subset_size=kid_size, kid_subsets=50)
 
 
-def paired_structure(root, rows):
+def paired_structure(root, rows, *, boxes=False):
     from skimage.metrics import structural_similarity
     for row in rows:
         with Image.open(root / row["input_image"]) as original, Image.open(
                 root / "fake" / row["generated_name"]) as generated:
             if original.size != generated.size or min(original.size) < 7:
                 raise ValueError(f"Incompatible paired structure sample: {row['generated_name']}")
-            score = float(structural_similarity(np.asarray(original.convert("L")),
-                                                np.asarray(generated.convert("L")), data_range=255))
+            a, b = np.asarray(original.convert("L")), np.asarray(generated.convert("L"))
+            score = float(structural_similarity(a, b, data_range=255))
             if not isfinite(score):
                 raise RuntimeError(f"Non-finite paired structural score: {row['generated_name']}")
-        yield dict(generated_name=row["generated_name"], grayscale_ssim=score)
+        result = dict(generated_name=row["generated_name"], grayscale_ssim=score)
+        if boxes:
+            values = []
+            height, width = a.shape
+            for _, x, y, w, h in read_boxes(root / row["input_label"], len(CLASSES)):
+                area = np.s_[max(0, int((y-h/2)*height)):min(height, round((y+h/2)*height)),
+                             max(0, int((x-w/2)*width)):min(width, round((x+w/2)*width))]
+                if min(a[area].shape) >= 7:
+                    values.append(float(structural_similarity(a[area], b[area], data_range=255)))
+            result.update(measurable_boxes=len(values), mean_box_ssim=float(np.mean(values)) if values else None)
+        yield result
 
 
-def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False, *, v1_ir_reference=False):
+def record_preservation(evaluation, inference, decisions_file, output):
+    """Summarize human decisions on the exact published validation outputs."""
+    expected_fields = ("generated_name", "sha256", "animal_preserved", "boxes_align", "reviewer")
+    signatures = [read_json(stage / "_complete.json")["signature"] for stage in (evaluation, inference)]
+    manifest = read_json(evaluation / "sample_manifest.json")
+    if Path(manifest["generated_root"]).resolve() != inference.resolve():
+        raise ValueError("Human review refers to a different inference publication")
+    records = manifest["generated"]
+    indexed = {row["generated_name"] for row in records}
+    template = {row["generated_name"]: row["sha256"] for row in read_csv(
+        evaluation / "visual_review.template.csv", expected_fields)}
+    if indexed != template.keys() or len(indexed) != len(records):
+        raise ValueError("Review template differs from the evaluated validation inventory")
+    decisions = {}
+    for row in read_csv(decisions_file, expected_fields):
+        name = row["generated_name"]
+        animal, boxes, reviewer = (row[key].strip() for key in expected_fields[2:])
+        if not (animal or boxes or reviewer):
+            continue
+        if (name not in indexed or Path(name).name != name or name in decisions or not reviewer
+                or animal not in {"yes", "no"} or boxes not in {"yes", "no"}
+                or row["sha256"] != template[name] or sha256(inference / "fake" / name) != template[name]):
+            raise ValueError(f"Invalid or stale human preservation decision: {name}")
+        decisions[name] = row
+    if not decisions:
+        raise ValueError("Record at least one explicit human preservation decision")
+    summary = dict(validation_images=len(indexed), reviewed=len(decisions), pending=len(indexed)-len(decisions),
+                   animal_preserved=sum(r["animal_preserved"].strip() == "yes" for r in decisions.values()),
+                   boxes_aligned=sum(r["boxes_align"].strip() == "yes" for r in decisions.values()),
+                   both_pass=sum(r["animal_preserved"].strip() == r["boxes_align"].strip() == "yes" for r in decisions.values()),
+                   evaluation=str(evaluation), inference=str(inference), decisions_sha256=sha256(decisions_file))
+    signature = digest([signatures, sha256(evaluation / "sample_manifest.json"), summary, decisions])
+    if not reusable(output, signature):
+        with build_directory(output, signature) as stage:
+            write_json(stage / "summary.json", summary)
+            write_csv(stage / "decisions.csv", decisions.values(), expected_fields)
+    return summary
+
+
+def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False, *, v1_ir_reference=False, matched_v1=False):
     base = cfg["paths"]["results"]
     if version_name == "v1":
-        if style != "mixed" and not (style == "ir" and v1_ir_reference):
+        if style != "mixed" and not (style == "ir" and v1_ir_reference) and not (matched_v1 and style in {"ir", "color"}):
             raise ValueError("Use --style mixed for the unlabeled mixed-domain V1 model")
-        tag = "v1_against_ir" if v1_ir_reference else "v1_mixed"
-        root = base / "compare_v1" / str(epoch)
+        tag = f"v1_matched_{style}" if matched_v1 else "v1_against_ir" if v1_ir_reference else "v1_mixed"
+        root = base / (f"compare_v1_{style}_matched" if matched_v1 else "compare_v1") / str(epoch)
     else:
         if style == "mixed":
             raise ValueError("V2 evaluation requires a verified IR or color reference domain")
@@ -148,15 +196,27 @@ def evaluate(cfg, version_name, style, mode, epoch, count=None, paired=False, *,
     paired_inputs = [root / row["input_image"] for row in rows] if paired else []
     assets = [path for path, _ in generated+references] + paired_inputs + [root / "manifest.json"]
     output = base / "evaluation" / tag / f"{epoch}_n{len(rows)}{'_paired' if paired else ''}"
-    signature = digest([2, rows, refs, cfg["seed"], cfg["cycle_gan"].get("sheet_limit", 24),
+    box_diagnostics = cfg.get("balanced_validation", False) and paired
+    if box_diagnostics:
+        assets.extend(root / row["input_label"] for row in rows)
+    signature = digest([3 if box_diagnostics else 2, rows, refs, cfg["seed"], cfg["cycle_gan"].get("sheet_limit", 24),
                         METRIC_VERSIONS, fingerprint(assets)])
     if reusable(output, signature):
         return output / "metrics.json"
     with build_directory(output, signature) as stage:
         metrics = calculate(cfg, generated, references, min(len(rows), 100))
         if paired:
-            structure = list(paired_structure(root, rows))
-            write_csv(stage / "paired_structure.csv", structure, ["generated_name", "grayscale_ssim"])
+            structure = list(paired_structure(root, rows, boxes=box_diagnostics))
+            fields = ["generated_name", "grayscale_ssim"]
+            if box_diagnostics:
+                fields += ["measurable_boxes", "mean_box_ssim"]
+                order = sorted(zip(structure, rows), key=lambda pair: (
+                    pair[0]["mean_box_ssim"] if pair[0]["mean_box_ssim"] is not None else 2, pair[0]["grayscale_ssim"]))
+                sheet(stage / "inspect_low_structure.png", review_rows(root, (row for _, row in order[:15])), 3)
+                write_csv(stage / "visual_review.template.csv", (dict(generated_name=row["generated_name"],
+                          sha256=sha256(root / "fake" / row["generated_name"]), animal_preserved="", boxes_align="",
+                          reviewer="") for row in rows), ["generated_name", "sha256", "animal_preserved", "boxes_align", "reviewer"])
+            write_csv(stage / "paired_structure.csv", structure, fields)
             metrics["mean_grayscale_ssim"] = sum(row["grayscale_ssim"] for row in structure) / len(structure)
             metrics["software"]["scikit-image"] = version("scikit-image")
         metrics.update(samples_per_domain=len(rows), seed=cfg["seed"], model=tag, epoch=epoch,

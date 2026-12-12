@@ -1,0 +1,81 @@
+<!doctype html><meta charset="utf-8"><title>NightWildlife frame review</title>
+<style>
+body{font:17px system-ui;background:#16211f;color:#f0f5f2;margin:2rem}button,input,select{font:inherit;margin:.25rem;padding:.45rem}
+img{width:48%;max-height:64vh;object-fit:contain;background:#101714}button:disabled{opacity:.4}fieldset{margin:.8rem 0}
+</style>
+<h1>CycleGAN frame and layout review</h1>
+<label>Reviewer <input id="reviewer" autocomplete="name"></label>
+<label>Queue <select id="queue"><option value="">All queues</option></select></label>
+<button id="prev">Previous</button><button id="next">Next</button><span id="progress"></span>
+<p id="info"></p><img id="source" alt="Source with annotations"><img id="crop" alt="Proposed crop with projected annotations">
+<fieldset><legend>Frame decision</legend><label><input id="complete" type="checkbox">All visible target animals are annotated</label><span id="actions"></span></fieldset>
+<fieldset><legend>Layout crop decision</legend><label>Evidence <input id="evidence" placeholder="Sheet ID or review note"></label>
+<button id="zero">Approve zero crop</button><button id="proposed">Approve proposed crop</button></fieldset>
+<button id="exportFrames">Download frame decisions</button><button id="exportCrops">Download layout decisions</button>
+<button id="saveSession">Save review session</button><label>Resume session <input id="session" type="file" accept=".json"></label>
+<script>
+const cards = __REVIEW_DATA__;
+const reviewId = '__REVIEW_ID__';
+const el = id => document.getElementById(id);
+const frames = new Map(), crops = new Map();
+let visible = cards, index = 0;
+function key(c) { return JSON.stringify([c.split, c.filename]); }
+function draw() {
+  const c = visible[index];
+  el('progress').textContent = `${index+1}/${visible.length} · ${frames.size} decisions`;
+  el('info').textContent = `${c.filename} · ${c.split} · ${c.layout} · ${c.suggested_domain} · ${c.flags}`;
+  el('source').src = c.original;
+  el('crop').src = c.crop;
+  el('complete').checked = false;
+  el('actions').replaceChildren();
+  for (const domain of (c.split.endsWith('_day') ? ['day','exclude'] : ['night_ir','night_color','exclude'])) {
+    const button = document.createElement('button');
+    button.textContent = frames.get(key(c))?.[2] === domain ? `${domain} ✓` : domain;
+    button.onclick = () => {
+      const name = el('reviewer').value.trim();
+      if (!name || (domain !== 'exclude' && !el('complete').checked)) return alert('Enter your name and confirm annotation completeness for accepted frames.');
+      frames.set(key(c), [c.split,c.filename,domain,name,domain === 'exclude' ? '' : 'yes']);
+      move(1);
+    };
+    el('actions').append(button);
+  }
+  el('proposed').textContent = `Approve ${Math.round(100*c.proposed_crop)}% crop`;
+  el('evidence').value = crops.get(c.layout)?.[3] || '';
+}
+function move(step) { index = Math.max(0, Math.min(visible.length-1,index+step)); draw(); }
+function cropDecision(useProposal) {
+  const c = visible[index], name = el('reviewer').value.trim(), evidence = el('evidence').value.trim();
+  if (!name || !evidence) return alert('Enter a reviewer and layout evidence.');
+  crops.set(c.layout,[c.layout,useProposal ? c.proposed_crop : 0,name,evidence]);
+  el('evidence').value = evidence;
+}
+function saveFile(name, text, type) {
+  const link = document.createElement('a'); link.href = URL.createObjectURL(new Blob([text],{type}));
+  link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+function download(name, cols, records) {
+  const csv = [cols,...records.values()].map(row => row.map(value => '"'+String(value).replaceAll('"','""')+'"').join(',')).join('\n');
+  saveFile(name,csv,'text/csv');
+}
+el('saveSession').onclick = () => saveFile('review-session.json', JSON.stringify({reviewId, frames:[...frames], crops:[...crops]}), 'application/json');
+el('session').onchange = async () => {
+  try {
+    const saved = JSON.parse(await el('session').files[0].text());
+    if (saved.reviewId !== reviewId) throw new Error('Session belongs to another bundle');
+    const frameRows = new Map(saved.frames), cropRows = new Map(saved.crops);
+    if (frames.size || crops.size) if (!confirm('Replace the currently loaded review decisions?')) return;
+    frames.clear(); crops.clear();
+    for (const entry of frameRows) frames.set(...entry);
+    for (const entry of cropRows) crops.set(...entry);
+    draw();
+  } catch (error) { alert(`Could not restore session: ${error.message}`); }
+};
+for (const name of new Set(cards.map(card => card.queue))) el('queue').append(new Option(name,name));
+el('queue').onchange = () => { visible = cards.filter(card => !el('queue').value || card.queue === el('queue').value); index=0; draw(); };
+el('prev').onclick = () => move(-1); el('next').onclick = () => move(1);
+el('zero').onclick = () => cropDecision(false); el('proposed').onclick = () => cropDecision(true);
+el('exportFrames').onclick = () => download('frame-decisions.csv',['split','filename','domain','reviewer','annotations_complete'],frames);
+el('exportCrops').onclick = () => download('crop-decisions.csv',['layout','bottom_fraction','reviewer','evidence'],crops);
+document.addEventListener('keydown', e => { if (!['INPUT','SELECT','BUTTON'].includes(e.target.tagName)) { if(e.key==='ArrowRight') move(1); if(e.key==='ArrowLeft') move(-1); } });
+draw();
+</script>

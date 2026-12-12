@@ -8,7 +8,7 @@ from src.demo_artifacts import (ARTIFACT_ERRORS, comparison_key, configured_path
                                 detector_runtime, gan_results, historical_results, metric_row, number, per_class_metrics,
                                 read_evaluation, read_gan_v2_release, read_training_validation, scene_identity,
                                 selectable_runs, stamp)
-from src.demo_inference import (category_options, decode_upload, detect, generate_scene, input_id,
+from src.demo_inference import (aspect_restored, category_options, decode_upload, detect, detection_document, generate_scene, input_id,
                                 load_detector, load_scene, translated, translator)
 from src.scene_generation.composition import Rejected
 
@@ -124,20 +124,25 @@ def overview(paths, runs):
 
 def translation(paths):
     heading("Day-to-night translation", "Run a published CycleGAN checkpoint on a fresh RGB upload using the CPU.")
-    release, v2 = paths.gan_v2_release, None
-    if release:
+    checkpoints = {"V1 · epoch 40": (None, paths.gan_checkpoint)}
+    configured = list(paths.gan_v2_releases)
+    if paths.gan_v2_release and paths.gan_v2_release not in {path for _, path in configured}:
+        configured.append((None, paths.gan_v2_release))
+    for expected_style, release in configured:
         try:
             v2 = read_gan_v2_release(release)
+            if expected_style and expected_style != v2["style"]:
+                raise ValueError("Checkpoint style differs from configuration")
+            title = f"V2 experimental · {v2['style']} · epoch {v2['epoch']} · {v2['initialization']} · {release.parents[4].name}"
+            checkpoints[title] = (release, v2["checkpoint"])
         except ARTIFACT_ERRORS:
             st.warning("The configured V2 checkpoint publication is unavailable or failed verification.")
-    choices = ["V1 · epoch 40"]
-    if v2:
-        choices.append(f"V2 · {v2['style']} · epoch {v2['epoch']}")
-    use_v2 = len(choices) > 1 and st.selectbox("Checkpoint", choices) != choices[0]
-    checkpoint = v2["checkpoint"] if use_v2 else paths.gan_checkpoint
-    selected_release = release if use_v2 else None
+    choices = list(checkpoints)
+    choice = st.selectbox("Checkpoint", choices) if len(choices) > 1 else choices[0]
+    selected_release, checkpoint = checkpoints[choice]
+    use_v2 = selected_release is not None
     revision = (str(checkpoint), stamp(checkpoint), stamp(paths.cyclegan / "models/networks.py"),
-                stamp(release / "_complete.json") if use_v2 else None)
+                stamp(selected_release / "_complete.json") if use_v2 else None)
     ready = bool((use_v2 or checkpoint.name == "40_net_G_A.pth") and revision[1] and revision[2])
     if not ready:
         checkpoint_label = "published V2 checkpoint" if use_v2 else "epoch-40 checkpoint"
@@ -161,8 +166,12 @@ def translation(paths):
         left.image(source[0], caption="Original RGB image", width="stretch")
     if entry and entry[0] == identity:
         _, data, metadata = entry
-        right.image(data, caption=f"CycleGAN output · {metadata['size']} × {metadata['size']}", width="stretch")
-        right.download_button("Download nighttime PNG", data, "nighttime.png", "image/png")
+        preserve = right.checkbox("Restore original frame aspect ratio", value=True)
+        view = aspect_restored(data, source[0].size) if preserve else data
+        right.image(view, caption="Aspect-restored preview" if preserve else "Native CycleGAN output", width="stretch")
+        right.download_button("Download displayed PNG", view, "nighttime.png", "image/png")
+        if preserve:
+            right.download_button("Download native output", data, "nighttime-native.png", "image/png")
         st.caption("To run detection on this output, select GAN translation in Wildlife detection.")
         st.json(metadata, expanded=False)
 
@@ -305,6 +314,8 @@ def detection_page(paths, runs):
         _, data, labels, latency = saved
         right.image(data, caption="Model predictions · amber bounding boxes", width="stretch")
         right.download_button("Download prediction overlay", data, "predictions.png", "image/png")
+        right.download_button("Download detections JSON", detection_document(run, source[0].size, confidence, labels),
+                              "detections.json", "application/json")
         st.caption(f"{len(labels)} detections · {latency:.1f} ms CPU inference · confidence ≥ {confidence:.0%}")
         if labels:
             counts = Counter(item["Species"] for item in labels)

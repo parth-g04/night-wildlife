@@ -170,6 +170,21 @@ class FixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed after review"):
             ingest(self.cfg, review, frames, crops, self.root / "stale")
 
+    def test_scalable_review_preserves_manual_decisions_and_filters_held_out_duplicates(self):
+        from gan_priority_review import build_review, filter_duplicates
+
+        output = build_review(self.cfg, self.root / "scalable", 2000, 400, 2000, scalable=True)
+        entries = read_json(output / "inventory.json")
+        self.assertTrue((output / "index.html").is_file())
+        self.assertTrue(list((output / "frames").glob("*.jpg")))
+        self.assertTrue(any("ambiguous_illumination" in row["flags"] for row in entries))
+        decisions = list(read_csv(output / "frame-decisions.template.csv", ("domain", "reviewer")))
+        self.assertTrue(all(not row["domain"] and not row["reviewer"] for row in decisions))
+        # The fixture images are the same grey frame across locations and splits.
+        selected, rejected = filter_duplicates(pool_index(self.cfg), [dict(split="train_day", filename="day.jpg")])
+        self.assertFalse(selected)
+        self.assertEqual(rejected[0]["reference"], "test_day/test.jpg")
+
     def test_rejects_location_overlap_missing_labels_and_filename_collisions(self):
         subset = self.paths["subset"]
         original = subset.read_text(encoding="utf-8")

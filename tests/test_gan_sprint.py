@@ -268,3 +268,41 @@ def test_cpu_application_upload_batch_preprocess_and_metadata(tmp_path, monkeypa
     second = json.loads(capsys.readouterr().out.splitlines()[-1])
     assert not second["cached"] and second["input_sha256"] != fresh["input_sha256"]
     assert second["output_sha256"] != fresh["output_sha256"]
+
+
+def test_matched_grid_checks_source_geometry_before_rendering(tmp_path):
+    from scripts import gan_sprint
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    for stage, geometry in ((left, [0, 0, 64, 32]), (right, [0, 0, 64, 31])):
+        stage.mkdir()
+        gan_sprint.write_json(stage / "sample_manifest.json", {
+            "generated": [{"source_image": "day.jpg", "geometry": {"crop": geometry}}], "reference": [],
+        })
+    with pytest.raises(ValueError, match="different inventories or geometry"):
+        gan_sprint.matched_grid(tmp_path / "grid", left / "metrics.json", right / "metrics.json")
+
+
+def test_human_preservation_report_checks_image_hash_and_counts_failures(tmp_path):
+    from gan_v2_quality import record_preservation
+
+    inference = tmp_path / "inference"
+    evaluation = tmp_path / "evaluation"
+    generated = inference / "fake" / "scene.png"
+    generated.parent.mkdir(parents=True)
+    evaluation.mkdir()
+    generated.write_bytes(b"render bytes")
+    for stage in (inference, evaluation):
+        write_json(stage / "_complete.json", {"signature": stage.name})
+    write_json(evaluation / "sample_manifest.json", {"generated_root": str(inference),
+               "generated": [{"generated_name": "scene.png"}]})
+    decision = dict(generated_name="scene.png", sha256=v1.sha256(generated), animal_preserved="yes", boxes_align="no", reviewer="fixture")
+    review = tmp_path / "decisions.csv"
+    write_csv(evaluation / "visual_review.template.csv", [decision], tuple(decision))
+    write_csv(review, [decision], tuple(decision))
+    summary = record_preservation(evaluation, inference, review, tmp_path / "preservation")
+    assert summary["reviewed"] == summary["animal_preserved"] == 1
+    assert summary["both_pass"] == summary["boxes_aligned"] == 0
+    generated.write_bytes(b"different render")
+    with pytest.raises(ValueError, match="stale human preservation"):
+        record_preservation(evaluation, inference, review, tmp_path / "stale")
