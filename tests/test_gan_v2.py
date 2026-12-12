@@ -140,6 +140,36 @@ class FixtureTests(unittest.TestCase):
         with Image.open(self.pool / "train_day/images/day.jpg") as image:
             self.assertEqual(image.size, (120, 100))
 
+    def test_priority_review_requires_explicit_crop_and_frame_approvals(self):
+        from gan_priority_review import CROP_FIELDS, FRAME_FIELDS, build_review, ingest
+        from gan_v2_cycle import ranked_validation
+
+        review = build_review(self.cfg, self.root / "review", 8, 8, 8)
+        rows = read_json(review / "inventory.json")
+        self.assertFalse(any(row["split"].startswith("test_") for row in rows))
+        self.assertTrue(all(row["proposed_crop"] == 0 for row in rows if row["layout"] == "A:120x100"))
+        frames = self.root / "decisions.csv"
+        crops = self.root / "crops.csv"
+        write_csv(crops, [dict(layout=row, bottom_fraction=0, reviewer="fixture", evidence="sheet")
+                          for row in sorted({row["layout"] for row in rows})], CROP_FIELDS)
+        allowed = {("train_day", "day.jpg"): "day", ("train_night", "ir.jpg"): "night_ir",
+                   ("val_day", "validation.jpg"): "day", ("val_night", "val_ir.jpg"): "night_ir"}
+        decisions = [dict(split=split, filename=name, domain=domain, reviewer="fixture", annotations_complete="yes")
+                     for (split, name), domain in allowed.items()]
+        write_csv(frames, decisions, FRAME_FIELDS)
+        summary = ingest(self.cfg, review, frames, crops, self.root / "verified")
+        self.assertIsNone(summary["preferred_domain"])
+        cfg = {**self.cfg, "verified_review_only": True, "paths": {**self.cfg["paths"],
+               "illumination_review": self.root / "verified/illumination_review.csv",
+               "crop_rules": self.root / "verified/crop_rules.yaml"}}
+        self.assertEqual([row.image.name for row in ranked_validation(cfg, pool_index(cfg))], ["validation.jpg"])
+        prepare(cfg, style="ir")
+        self.assertEqual(len(verify_prepared(cfg["paths"]["dataset"], required=("day", "night_ir"))), 2)
+        stale = self.pool / "train_day/labels/day.txt"
+        stale.write_text("0 .5 .5 .1 .08\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "changed after review"):
+            ingest(self.cfg, review, frames, crops, self.root / "stale")
+
     def test_rejects_location_overlap_missing_labels_and_filename_collisions(self):
         subset = self.paths["subset"]
         original = subset.read_text(encoding="utf-8")

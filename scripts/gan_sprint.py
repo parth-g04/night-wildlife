@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from time import monotonic
 from uuid import uuid4
 
 import yaml
@@ -17,6 +18,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 from common import load_config, resolve_repo_path
 from gan_detector_handoff import handoff
 from gan_inference import NightTranslator
+from gan_priority_review import build_review, ingest
 from gan_v1_sprint import review_package, translate, v1_inventory
 from gan_v2_cycle import (checkpoint_complete, eligible_layouts, infer, ranked_validation, source_rows, train,
                           v2_inference)
@@ -26,7 +28,8 @@ from gan_v2_quality import evaluate
 from hardware import check_gpu, machine
 from make_synthetic_dataset import sha256
 from prepare_gan_v2 import prepare
-from src.scene_generation.storage import safe_id
+from src.demo_artifacts import published_document
+from src.scene_generation.storage import assert_file, safe_id
 
 
 def admission(device):
@@ -93,25 +96,27 @@ def app_smoke(cfg, root, device, image=None, *, fresh=False):
         output_sha256=sha256(output / "night.png"), metadata=read_json(output / "metadata.json"))
 
 
-def evaluate_pilot(cfg, epoch, count, compare_v1):
-    name = "v2_ir_pilot"
+def evaluate_pilot(cfg, epoch, count, compare_v1, style="ir"):
+    if compare_v1 and style != "ir":
+        raise ValueError("The matched V1 reference workflow currently supports IR")
+    name = f"v2_{style}_pilot"
     results = cfg["paths"]["results"]
     run = results / "runs" / name
     if not checkpoint_complete(run / "checkpoints" / name, epoch):
-        raise FileNotFoundError(f"Complete V2 IR epoch {epoch} required under {run}")
+        raise FileNotFoundError(f"Complete V2 {style} epoch {epoch} required under {run}")
     admission("cuda:0")
     pool = pool_index(cfg)
     entries = ranked_validation(cfg, pool)
     if len(entries) != count:
         raise ValueError(f"Approve crops for at least {count} validation-day images. Found {len(entries)}")
-    reviewed_ir = [pool[key] for key, domain in reviewed_illumination(cfg, pool).items()
-                   if key[0] == "val_night" and domain == "night_ir"]
-    approved_ir = sum(1 for _ in eligible_layouts(cfg, pool, reviewed_ir))
-    if approved_ir < count:
-        raise ValueError(f"Review at least {count} IR validation references. Found {approved_ir}")
-    v2_inference(cfg, "ir", "pilot", epoch)
-    metrics = evaluate(cfg, "v2", "ir", "pilot", epoch, count, paired=True)
-    log("v2_ir_metrics", file=metrics, values=read_json(metrics))
+    references = [pool[key] for key, domain in reviewed_illumination(cfg, pool).items()
+                  if key[0] == "val_night" and domain == f"night_{style}"]
+    approved = sum(1 for _ in eligible_layouts(cfg, pool, references))
+    if approved < count:
+        raise ValueError(f"Review at least {count} {style} validation references. Found {approved}")
+    v2_inference(cfg, style, "pilot", epoch)
+    metrics = evaluate(cfg, "v2", style, "pilot", epoch, count, paired=True)
+    log("v2_metrics", style=style, file=metrics, values=read_json(metrics))
     if compare_v1:
         infer(cfg, list(source_rows(cfg, entries, 256, None)), 256,
               cfg["paths"]["v1_checkpoints"] / "40_net_G_A.pth", results / "compare_v1" / "40")
@@ -139,6 +144,8 @@ def main(argv=None):
     parser.add_argument("--package", default="first500")
     parser.add_argument("--export-name", default="first500")
     parser.add_argument("--v2-run", default="ir_deadline")
+    parser.add_argument("--v2-approvals", help="Published prioritized-review approvals directory")
+    parser.add_argument("--style", choices=("ir", "color"), help="Defaults to the verified recommendation or legacy IR")
     stages = parser.add_subparsers(dest="stage", required=True)
     stages.add_parser("preflight").add_argument("--device", default="auto")
     generation = stages.add_parser("v1-translate")
@@ -151,6 +158,13 @@ def main(argv=None):
     export.add_argument("--dgx-config", default="configs/dgx.yaml")
     export.add_argument("--detector-config", default="configs/detector_experiments.yaml")
     stages.add_parser("v2-prepare")
+    review = stages.add_parser("v2-review-bundle")
+    review.add_argument("--train-frames", type=int, default=32, help="Shortlist per training domain")
+    review.add_argument("--validation-frames", type=int, default=24, help="Shortlist per validation split")
+    review.add_argument("--per-layout", type=int, default=8, help="Maximum per layout and queue")
+    approved = stages.add_parser("v2-ingest")
+    approved.add_argument("--frames", required=True)
+    approved.add_argument("--crops", required=True)
     pilot = stages.add_parser("v2-pilot")
     pilot.add_argument("--pilot-limit", type=int, default=150)
     pilot.add_argument("--epochs", type=int, nargs=2, default=[1, 1], metavar=("CONSTANT", "DECAY"))
@@ -180,6 +194,21 @@ def main(argv=None):
         pilot_cfg = v2_config(cfg, root, args)
         pilot_cfg["seed"] = args.seed
         cfg["seed"] = args.seed
+        workspace = pilot_cfg["paths"]["dataset"].parent
+        style = args.style or "ir"
+        if args.v2_approvals:
+            approvals = resolve_repo_path(args.v2_approvals)
+            marker = read_json(approvals / "_complete.json")
+            recommendations = published_document(approvals, "summary.json", marker)
+            for key, filename in (("illumination_review", "illumination_review.csv"), ("crop_rules", "crop_rules.yaml")):
+                source = approvals / filename
+                assert_file(source, marker["files"][filename])
+                pilot_cfg["paths"][key] = source
+            pilot_cfg["verified_review_only"] = True
+            style = args.style or recommendations["preferred_domain"]
+            if not style or min(recommendations["domains"][style][key] for key in ("train_pairs", "validation_pairs")) < 2:
+                raise ValueError("At least two verified training and validation pairs are needed for this domain")
+            log("verified_domain", style=style, review=approvals, **recommendations["domains"][style])
         log("stage_start", stage=args.stage, root=root)
         if args.stage == "preflight":
             preflight(cfg, root, args.device)
@@ -192,8 +221,17 @@ def main(argv=None):
             report = handoff(load_config(args.dgx_config), cfg, root, package, resolve_repo_path(args.review),
                              export_name, args.detector_config, args.seed)
             log("validated_detector_dataset", report=report)
+        elif args.stage == "v2-review-bundle":
+            if min(args.train_frames, args.validation_frames, args.per_layout) < 1:
+                raise ValueError("Review budgets must be positive")
+            output = build_review(pilot_cfg, workspace / "review", args.train_frames, args.validation_frames, args.per_layout)
+            log("prioritized_review_ready", review=output)
+        elif args.stage == "v2-ingest":
+            values = ingest(pilot_cfg, workspace / "review", resolve_repo_path(args.frames),
+                            resolve_repo_path(args.crops), workspace / "approvals")
+            log("verified_review_published", approvals=workspace / "approvals", **values)
         elif args.stage == "v2-prepare":
-            prepare(pilot_cfg, style="ir")
+            prepare(pilot_cfg, style=style)
         elif args.stage == "v2-pilot":
             if platform.system() != "Linux":
                 raise RuntimeError("V2 pilot training runs on the Linux DGX")
@@ -201,13 +239,22 @@ def main(argv=None):
                 raise ValueError("Pilot size and both epoch counts must be positive")
             dataset = pilot_cfg["paths"]["dataset"]
             if not (dataset / "_complete.json").is_file():
-                raise FileNotFoundError(f"Run v2-prepare with reviewed IR inputs first: {dataset}")
-            admission("cuda:0")
-            train(pilot_cfg, "ir", "pilot")
+                raise FileNotFoundError(f"Run v2-prepare with reviewed {style} inputs first: {dataset}")
+            device = admission("cuda:0")
+            run = pilot_cfg["paths"]["results"] / "runs" / f"v2_{style}_pilot"
+            fresh = not (run / "training.log").exists()
+            start = monotonic()
+            train(pilot_cfg, style, "pilot")
+            if fresh and (run / "training.log").is_file():
+                selected = read_json(run / "data" / "selection.json")
+                duration = monotonic()-start
+                write_json(run / "benchmark.json", dict(elapsed_seconds=duration, device=device, style=style,
+                           epochs=sum(args.epochs), day_images=len(selected["A"]), night_images=len(selected["B"]),
+                           steps_per_epoch=max(map(len, selected.values())), plan_sha256=sha256(run / "data/plan.json")))
         elif args.stage == "v2-evaluate":
             if args.count < 2 or args.epoch < 1:
                 raise ValueError("Evaluation needs at least two samples and a positive checkpoint epoch")
-            evaluate_pilot(pilot_cfg, args.epoch, args.count, args.compare_v1)
+            evaluate_pilot(pilot_cfg, args.epoch, args.count, args.compare_v1, style)
         elif args.stage == "app-smoke":
             app_smoke(cfg, root, args.device, args.image, fresh=args.fresh)
         else:

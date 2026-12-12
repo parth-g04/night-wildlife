@@ -211,12 +211,20 @@ def reviewed_illumination(cfg, pool):
     for row in read_csv(path, ("split", "filename", "domain", "reviewer", "annotations_complete")):
         key = row["split"], row["filename"]
         domain = row["domain"]
-        allowed = {"day", "exclude"} if key[0] == "train_day" else {"night_ir", "night_color", "exclude"}
-        if (key not in pool or key in review or key[0] not in {"train_day", "train_night", "val_night"}
+        allowed = {"day", "exclude"} if key[0] in {"train_day", "val_day"} else {"night_ir", "night_color", "exclude"}
+        if (key not in pool or key in review or key[0] not in {"train_day", "train_night", "val_day", "val_night"}
                 or domain not in allowed or not row["reviewer"].strip()):
             raise ValueError(f"{path}: invalid or duplicate illumination decision {row}")
-        if key[0].startswith("train_") and domain != "exclude" and row["annotations_complete"] != "yes":
-            raise ValueError(f"Confirm target annotation completeness for approved training image {key}")
+        strict = cfg.get("verified_review_only", False)
+        if (strict or key[0].startswith("train_")) and domain != "exclude" and row["annotations_complete"] != "yes":
+            raise ValueError(f"Confirm target annotation completeness for approved image {key}")
+        if strict and domain != "exclude":
+            entry = pool[key]
+            for column, asset in (("image_sha256", entry.image), ("label_sha256", entry.label)):
+                with asset.open("rb") as stream:
+                    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+                if row.get(column) != actual:
+                    raise ValueError(f"Verified review asset changed: {asset}")
         review[key] = domain
     return review
 

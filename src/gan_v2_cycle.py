@@ -15,7 +15,7 @@ from PIL import Image
 from gan_geometry import Geometry, bottom_crop, images_in, read_boxes, write_boxes
 from gan_v2_audit import annotate, sheet
 from gan_v2_data import (CLASSES, V1_EPOCHS, build_directory, digest, fingerprint, layout_for, layouts,
-                         log, pool_index, read_json, require_cuda, reusable, upstream_dir, write_csv,
+                         log, pool_index, read_json, require_cuda, reusable, reviewed_illumination, upstream_dir, write_csv,
                          write_json)
 from make_synthetic_dataset import sha256
 from prepare_gan_v2 import crop_rules, verify_prepared
@@ -199,6 +199,9 @@ def train(cfg, style="ir", mode="pilot"):
 
 def ranked_validation(cfg, pool):
     rows = [entry for entry in pool.values() if entry.pool == "val_day"]
+    if cfg.get("verified_review_only"):
+        review = reviewed_illumination(cfg, pool)
+        rows = [entry for entry in rows if review.get(entry.key) == "day"]
     rows = list(eligible_layouts(cfg, pool, rows))
     random.Random(cfg["seed"]).shuffle(rows)
     limit = int(cfg["cycle_gan"].get("validation_limit", 0))
