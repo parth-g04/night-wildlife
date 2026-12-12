@@ -1,0 +1,124 @@
+"""Exercise the report collector against the published artifact contracts."""
+
+import csv
+import shutil
+
+from PIL import Image
+import pytest
+
+from src.report_evidence import Evidence, collect_detectors, collect_gan, main
+from src.scene_generation.storage import checksum, publish, read_json, write_json
+from test_demo_app import published  # noqa: F401
+
+
+def test_detector_roots_history_and_linked_evaluations(published):
+    main_root = published.results / "detector_experiments/v2"
+    handoff = published.results / "gan_deadline/v1_epoch40_seed42/handoffs/first500/detector"
+    handoff.mkdir(parents=True)
+    shutil.copyfile(main_root / "_detector_run.json", handoff / "_detector_run.json")
+    validation = handoff.parent / "validation"
+    validation.mkdir()
+    write_json(validation / "_complete.json", {"signature": "validated"})
+    write_json(validation / "report.json", {"dataset": "C_V1", "status": "passed", "eligible_translations": 11})
+    origin = main_root / "serengeti/D/seed_42/full"
+    dest = handoff / "serengeti/C_V1/seed_42/full"
+    shutil.copytree(origin, dest, ignore=shutil.ignore_patterns("evaluate_validation"))
+    model = dest / "yolov8m"
+    composition = read_json(dest / "prepared/composition.json")
+    for mode in ("validation", "test"):
+        with publish(model / f"evaluate_{mode}", mode, recipe={"inputs": {
+            str(model / "training"): checksum(model / "training/_complete.json"),
+            str(dest / "prepared"): checksum(dest / "prepared/_complete.json"),
+        }}) as stage:
+            write_json(stage / "metrics.json", dict(mode=mode, threshold_selected_on="validation", protocol="COCO",
+                       evaluation_inventory=f"{mode}-inventory", validation_inventory="val-sha", metric_definition={},
+                       composition=composition, subsets={"all": {
+                           "status": "complete", "images": 4, "objects": 3,
+                           "ap": {"mAP50": .25, "classes": {"elephant": {"AP50": .25, "AP50-95": None}},
+                                  "pr_curves": {"elephant": {"recall": [0., 1.], "precision": [.5, 0.]}}},
+                       }, "dusk": {"status": "unavailable", "images": 0, "objects": 0}}))
+    corrupt = main_root / "serengeti/D/seed_42/pilot/yolov8m/evaluate_validation/metrics.json"
+    corrupt.write_text("{}", encoding="utf-8")
+    evidence = Evidence()
+    collect_detectors(evidence, published.results, [])
+    assert set(evidence.roots["detector"]) == {str(main_root), str(handoff)}
+    assert evidence.roots["handoff"] == [str(handoff.parent)]
+    assert evidence.rows["handoff_validation"][0]["value"] == 11
+    assert any("checksum" in issue["detail"].lower() for issue in evidence.issues)
+    assert {r["epoch"] for r in evidence.rows["detector_training"] if r["experiment"] == "C_V1"} == {1, 2}
+    assert any(r["experiment"] == "C_V1" and r["count"] == 50 for r in evidence.rows["dataset_distribution"])
+    rows = [r for r in evidence.rows["detector_evaluation"] if r["experiment"] == "C_V1"]
+    assert {r["stage"] for r in rows} == {"standalone_validation", "final_test"}
+    assert {r["isolation"] for r in rows} == {"Historical / legacy protocol"}
+    assert {r["status"] for r in rows if r["subset"] == "dusk"} == {"unavailable"}
+    assert {r["status"] for r in rows if r["subset"] == "night"} == {"unpublished"}
+    assert len({r["comparison_group"] for r in rows}) == 2
+    assert len(evidence.rows["detector_pr"]) == 4
+    assert all(r["AP50-95"] is None for r in evidence.rows["detector_per_class"])
+
+
+def test_gan_matching_uses_reference_inventory_and_omits_incomplete(tmp_path):
+    root = tmp_path / "gan_v2"
+    for model, epoch, reference in (("v1_mixed", 10, "mixed"), ("v1_against_ir", 40, "ir"),
+                                    ("v2_ir_pilot", 1, "ir"), ("v2_ir_pilot", 2, "different-ir")):
+        path = root / "evaluation" / model / f"{epoch}_n2"
+        path.mkdir(parents=True)
+        write_json(path / "_complete.json", {"signature": "gan"})
+        write_json(path / "metrics.json", dict(model=model, epoch=epoch, fid=float(epoch), kid_mean=-.05,
+                   samples_per_domain=2, seed=42, kid_subset_size=2, kid_subsets=50, feature_extractor="fixture",
+                   weights_sha256="fixture", input_resize="bicubic", feature_resize="inception", software={}))
+        write_json(path / "sample_manifest.json", dict(
+            generated=[dict(source_image=f"day{i}", split="val_day", geometry={"model": model}) for i in range(2)],
+            reference=[dict(source_image=f"{reference}{i}", split="val_night", geometry={}) for i in range(2)]))
+    (root / "evaluation/v1_mixed/10_n2/_complete.json").unlink()
+    evidence = Evidence()
+    collect_gan(evidence, tmp_path, [])
+    assert not evidence.issues
+    rows = {(r["model"], r["epoch"]): r for r in evidence.rows["gan_checkpoints"]}
+    assert len(rows) == 3
+    assert rows["v1_against_ir", 40]["comparison_group"] == rows["v2_ir_pilot", 1]["comparison_group"]
+    assert rows["v2_ir_pilot", 1]["generated_geometry"] != rows["v1_against_ir", 40]["generated_geometry"]
+    assert rows["v2_ir_pilot", 1]["comparison_group"] != rows["v2_ir_pilot", 2]["comparison_group"]
+    assert rows["v2_ir_pilot", 1]["kid_std"] is None
+
+
+def test_cli_reports_missing_values_scene_diagnostics_and_png_provenance(tmp_path):
+    results = tmp_path / "results"
+    scene = results / "scene_generation/pilot_cross_v2_anatomy_review"
+    with publish(scene / "compare", "compare") as stage:
+        write_json(stage / "report.json", {"v1": {"generated": 3, "measured_scenes": 3, "overlap_violations": 1},
+                   "v2": {"generated": 4, "measured_scenes": 4, "overlap_violations": 0, "approved": None}})
+    obj = dict(asset_id="lion", placement={"contact_px": [10, 20], "height_fraction": .25, "scale": 1.1},
+               source={"dataset": "serengeti", "image_id": "lion-a"}, **{"class": "big_cat"},
+               appearance={"local_luma": 18, "matched_luma": 26})
+    obj2 = {**obj, "asset_id": "hyena", "class": "hyena", "placement": {"contact_px": [20, 20], "height_fraction": .125}}
+    with publish(scene / "screen", "screen") as stage:
+        write_json(stage / "items.json", [dict(id="sample", size=[60, 41], illumination="ir",
+                   background={"id": "bg"}, instances=[obj, obj2])])
+        write_json(stage / "report.json", {"aggregate": {"attempted": 5}, "scenes": []})
+    changed = scene / "screen/report.json"
+    changed.write_text("{}", encoding="utf-8")
+    out = tmp_path / "evidence"
+    assert main(["--results", str(results), "--output", str(out)]) == 0
+    manifest = read_json(out / "evidence_manifest.json")
+    assert manifest["png_dpi"] == 300
+    assert manifest["issues"][0]["path"] == str(changed)
+    assert "gan_checkpoints" in manifest["empty_tables"]
+    assert "detector_historical" not in manifest["empty_tables"]
+    with (out / "scene_comparison.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert next(r for r in rows if r["metric"] == "approved")["value"] == ""
+    assert next(r for r in rows if r["version"] == "v2" and r["metric"] == "overlap_violations")["value"] == "0"
+    with (out / "scene_pairs.csv").open(newline="", encoding="utf-8") as stream:
+        pair, = csv.DictReader(stream)
+    assert pair["first_to_second_height_ratio"] == "2.0"
+    assert pair["contact_y_gap_fraction"] == "0.0"
+    with (out / "scene_instances.csv").open(newline="", encoding="utf-8") as stream:
+        assert next(csv.DictReader(stream))["matched_minus_local_luma"] == "8"
+    plot, = out.glob("scene_comparison_*measurable_rendered*.png")
+    with Image.open(plot) as png:
+        assert png.width >= 2400 and int(png.info["dpi"][0]) >= 299
+    assert manifest["outputs"][plot.name]["sha256"] == checksum(plot)
+    assert manifest["outputs"][plot.name]["sources"] == [str(scene / "compare/report.json")]
+    with pytest.raises(SystemExit):
+        main(["--results", str(results), "--output", str(out)])

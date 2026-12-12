@@ -46,3 +46,6 @@ Use the existing DGX virtual environment and run this pipeline independently of 
 The [detector experiment runbook](docs/DETECTOR_EXPERIMENTS.md) covers native
 Serengeti and iWildCam registries, matched data sampling, model-specific
 training, the shared COCO evaluator, and exact DGX commands.
+
+Use the [report evidence runbook](docs/REPORT_EVIDENCE.md) to collect submission
+figures and tables from published DGX runs and review nighttime quality findings.
