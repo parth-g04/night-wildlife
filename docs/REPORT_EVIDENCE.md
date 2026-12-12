@@ -9,7 +9,7 @@ cd /home/labuser-AI-2/parth/night-wildlife
 source .venv/bin/activate
 python -m pytest -q
 OUT="results/report_evidence/submission_$(date -u +%Y%m%dT%H%M%SZ)"
-python -m src.report_evidence --results results --output "$OUT" --dpi 300
+python -m src.report_evidence --results results --output "$OUT" --dpi 300 --samples-per-stage 4
 python - "$OUT/evidence_manifest.json" <<'PY'
 import json
 import sys
@@ -35,11 +35,16 @@ Figures are 300 DPI by default. `evidence_manifest.json` records the discovered 
 | --- | --- |
 | `gan_checkpoints.csv`, FID/KID figures | Compare within the same `comparison_group`, which binds the ordered validation sources and reference geometry, reference style, sample count, seed and feature protocol. The generated geometry hash shows when preprocessing differs between models. KID bars show the reported subset standard deviation. Small-sample FID is exploratory. |
 | `detector_training.csv`, trainer figures and loss plots | Read actual epochs, metrics and available loss terms in `training/history.json`. The trainer evaluator is recorded per run. GAN loss logs are separate training snapshots, with restart segments retained. |
+| `detector_epoch_endpoints.csv`, endpoint and trainer comparison figures | Compare exact epoch 1 with the final recorded epoch. A missing endpoint stays blank. The final trainer epoch may differ from the checkpoint selected by trainer fitness. Trainer arm plots use matching validation scope, evaluator, detector and epoch. |
 | `detector_evaluation.csv`, subset, PR and per-class figures | Separate standalone validation, final test, stress and cross-dataset modes. `all` represents overall. COCO PR curves are the stored interpolated precision at IoU 0.50. Operating precision, recall and F1 use the validation-selected confidence threshold. Check inventory, protocol, seed, profile and isolation before comparing. |
+| `detector_comparisons.csv`, standalone arm and architecture figures | Compare A, B, C_V1, D and E within one detector and a matching evaluation group. Compare YOLOv8m, Faster R-CNN and RT-DETR within the same arm and matching training and evaluation inventories. Figures require two measured variants, and the CSV records unmatched variants. A full C_V1 handoff evaluation can have different membership from a main pilot. E stays pending wherever the required approved export or evaluation is unpublished. |
 | `detector_historical.csv` | Cite the tracked A/B/D Ultralytics baselines under their historical split labels and protocol. The historical test labels refer to that experiment, while final test in the new pipeline comes from `evaluate_test`. |
 | `dataset_distribution.csv`, `handoff_validation.csv` | Report the published train, validation and test compositions, including species, period, illumination and real/synthetic kinds where present. The C_V1 handoff validation receipt covers dataset preparation and eligibility. Detector scores come from training and evaluation publications. |
 | `scene_comparison.csv`, `scene_screening.csv` | Report the feasibility funnel, exclusion reasons and common geometry and luminance measurements. Use `measured_scenes` as the cohort denominator. Ground-contact totals count instance violations, while overlap and illumination totals count flagged scenes. The V1 distribution covers rendered scenes and the V2 distribution covers review candidates. Published export approval totals have their own rows. |
 | `scene_assets.csv`, `scene_instances.csv`, `scene_pairs.csv` | Inspect reuse by asset and original source ID, rendered height by ground-contact position, pairwise height ratios at similar contact depths, and foreground/background luma offsets. These are diagnostic measurements. |
+| `sam_quality.csv`, `sam_lineage.csv`, SAM figures | Show V1 candidate checks, V2 automatic screening and the published anatomy review summary. The lineage table joins the same cutouts to the V1 segment receipt referenced by V2. V2 reuses the SAM masks and applies extra cutout checks. The counts describe a screening funnel, with no new SAM model evaluation. |
+| `sample_images.csv`, `images/`, annotated PNG plates | Use saved GAN checkpoint/preservation sheets, SAM review sheets, scene comparison sheets, scene image/overlay pairs and detector overlays. Copied files retain the original bytes and dimensions. PNG plates use the requested DPI. Detector overlays are the evaluator's saved examples, which prioritize count errors. They are illustrative examples with split and run labels. During model selection use validation examples. |
+| `rtdetr_diagnostics.json`, RT-DETR learning-rate figures | Inspect the published pilot settings, backend version, per-epoch AP, loss and learning-rate columns. When retained, the native `args.yaml` and `results.csv` are snapshotted and the CSV is checked against the published history. [Follow-up procedure](RTDETR_FOLLOWUP.md) |
 
 ## CycleGAN V1 inference findings
 

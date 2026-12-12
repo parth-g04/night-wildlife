@@ -18,11 +18,19 @@ from .scene_generation.storage import checksum, digest, publish, write_json
 
 DETECTOR_ID = "dataset experiment seed profile detector isolation"
 EVALUATION_ID = "stage mode protocol inventory validation_inventory comparison_group"
+REPORT_SUBSETS = ("all", "day", "dusk", "night")
+REPORT_ARMS = ("A", "B", "C_V1", "D", "E")
+REPORT_MODELS = ("yolov8m", "fasterrcnn_r50_fpn", "rtdetr_l")
 TABLES = {
     "detector_training": f"run {DETECTOR_ID} evaluator epoch metric value source",
+    "detector_epoch_endpoints": (f"run {DETECTOR_ID} evaluator train_fingerprint validation_fingerprint metric "
+                                 "configured_epochs first_recorded_epoch epoch_1 final_recorded_epoch final delta source"),
     "detector_evaluation": (f"run {DETECTOR_ID} {EVALUATION_ID} subset status images objects "
-                            "mAP50 mAP50-95 precision recall f1 operating_confidence match_iou "
+                            "mAP50 mAP50-95 precision recall f1 operating_confidence match_iou train_fingerprint "
                             "latency_mean_ms latency_median_ms latency_p95_ms count_mae source"),
+    "detector_comparisons": (f"comparison axis group run {DETECTOR_ID} {EVALUATION_ID} subset status images objects "
+                             "mAP50 mAP50-95 precision recall f1 operating_confidence match_iou train_fingerprint "
+                             "latency_mean_ms latency_median_ms latency_p95_ms count_mae source"),
     "detector_per_class": (f"run {DETECTOR_ID} {EVALUATION_ID} subset species "
                            "AP50 AP50-95 objects precision recall source"),
     "detector_pr": f"run {DETECTOR_ID} {EVALUATION_ID} subset species iou recall precision source",
@@ -36,6 +44,10 @@ TABLES = {
     "gan_loss": "run epoch iteration segment metric value source",
     "scene_comparison": "run version cohort dimension metric value source",
     "scene_screening": "run scene status dimension metric value source",
+    "sam_quality": "run stage cohort asset_id category illumination metric value source",
+    "sam_lineage": ("run v1_run asset_id category illumination sam_score mask_box_iou mask_inside_box "
+                    "v1_structural_flags v2_eligible v2_holes v2_fragments v2_warnings source v1_source lineage_source"),
+    "sample_images": "kind run scope label image_id width height sha256 output source provenance",
     "scene_assets": "run cohort species asset_id source_id appearances source",
     "scene_instances": ("run cohort scene illumination background species asset_id source_id contact_x "
                         "contact_y contact_y_fraction height_fraction scale original_luma matched_luma "
@@ -48,12 +60,14 @@ EVALUATION_STAGE = {"validation": "standalone_validation", "test": "final_test",
 
 
 class Evidence:
-    def __init__(self):
+    def __init__(self, sample_limit=0):
         self.rows = {name: [] for name in TABLES}
         self.sources = {}
         self.issues = []
         self.roots = {}
         self.coverage = {}
+        self.sample_limit = sample_limit
+        self.samples = {}
 
     def issue(self, path, detail):
         self.issues.append({"path": str(path), "detail": str(detail)})
@@ -66,7 +80,7 @@ class Evidence:
         self.sources[key] = entry
         return entry["sha256"]
 
-    def published(self, stage, filename, *, signature_only=False):
+    def published_bytes(self, stage, filename, *, signature_only=False):
         marker_path = safe_file(stage, "_complete.json")
         marker_bytes = marker_path.read_bytes()
         marker = json.loads(marker_bytes)
@@ -80,11 +94,13 @@ class Evidence:
                 raise ValueError(f"Published artifact checksum changed: {path}")
         elif not signature_only:
             raise ValueError(f"Missing publication file checksums: {stage}")
-        data = json.loads(payload)
         self.record(marker_path, marker_bytes, "publication_marker")
         self.record(path, payload, "published_artifact", publication=str(marker_path),
                     integrity="verified_file_checksum" if files is not None else "signature_marker_only")
-        return data
+        return payload
+
+    def published(self, stage, filename, *, signature_only=False):
+        return json.loads(self.published_bytes(stage, filename, signature_only=signature_only))
 
     def add(self, table, **row):
         self.rows[table].append(row)
@@ -155,23 +171,36 @@ def collect_detector(evidence, run):
                 "evaluation": {mode: "unpublished" for mode in EVALUATION_STAGE}}
     evidence.coverage["detector_runs"].append(coverage)
     stage = run.folder / "training"
-    evidence.published(stage, "training.json")
-    evidence.published(stage, "composition.json")
+    training = evidence.published(stage, "training.json")
+    composition = evidence.published(stage, "composition.json")
+    fingerprints = composition.get("split_fingerprints", {})
     faster = run.detector == "fasterrcnn_r50_fpn"
     evaluator = "Torchvision + COCO AP" if faster else "Ultralytics"
     try:
         history = evidence.published(stage, "history.json")
         if not isinstance(history, list) or not all(isinstance(row, dict) for row in history):
             raise ValueError("Invalid trainer history")
+        by_epoch = {}
         for row in history:
             epoch = number(row.get("epoch"))
             if epoch is None or epoch <= 0 or int(epoch) != epoch:
                 evidence.issue(stage / "history.json", "Skipped a history row without a valid epoch")
                 continue
+            epoch = int(epoch)
+            if epoch in by_epoch:
+                raise ValueError(f"Duplicate trainer history epoch {epoch}")
+            by_epoch[epoch] = row
+        for epoch, row in sorted(by_epoch.items()):
             for key, value in row.items():
                 if key != "epoch":
-                    evidence.add("detector_training", **context, evaluator=evaluator, epoch=int(epoch),
+                    evidence.add("detector_training", **context, evaluator=evaluator, epoch=epoch,
                                  metric=key, value=number(value), source=str(stage / "history.json"))
+        if by_epoch:
+            collect_epoch_endpoints(evidence, context, evaluator, stage, by_epoch, fingerprints, run.settings)
+        if run.detector == "rtdetr_l":
+            from .report_rtdetr import audit
+
+            audit(evidence, run.folder, training, by_epoch)
         coverage["trainer_history"] = "published"
     except ARTIFACT_ERRORS as exc:
         coverage["trainer_history"] = "unavailable"
@@ -183,29 +212,45 @@ def collect_detector(evidence, run):
             record = evidence.published(stage, "metrics.json")
             if expected != record:
                 raise ValueError("Evaluation changed while collecting evidence")
-            collect_evaluation(evidence, context, stage, record)
+            collect_evaluation(evidence, context, stage, record, fingerprints.get("train"))
             coverage["evaluation"][mode] = "published"
+            if evidence.sample_limit:
+                from .report_evidence_media import detector_samples
+
+                detector_samples(evidence, run, stage, mode)
         except ARTIFACT_ERRORS as exc:
             coverage["evaluation"][mode] = "invalid"
             evidence.issue(stage, exc)
 
 
-def collect_evaluation(evidence, context, stage, record):
+def collect_epoch_endpoints(evidence, context, evaluator, stage, history, fingerprints, settings):
+    first, last = min(history), max(history)
+    metrics = {key for row in history.values() for key in row if "loss" in key.lower() or "mAP" in key}
+    for metric in sorted(metrics):
+        initial, final = number(history.get(1, {}).get(metric)), number(history[last].get(metric))
+        evidence.add("detector_epoch_endpoints", **context, evaluator=evaluator, metric=metric,
+                     configured_epochs=settings.get("epochs"), first_recorded_epoch=first, epoch_1=initial,
+                     final_recorded_epoch=last, final=final, delta=final-initial if None not in (initial, final) else None,
+                     train_fingerprint=fingerprints.get("train"), validation_fingerprint=fingerprints.get("val"),
+                     source=str(stage / "history.json"))
+
+
+def collect_evaluation(evidence, context, stage, record, train_fingerprint):
     mode = record["mode"]
     group = digest([context["dataset"], context["profile"], context["seed"], context["isolation"],
                     record["protocol"], mode, record["evaluation_inventory"], record["metric_definition"],
-                    record.get("harmonization")])
+                    record.get("annotation"), record.get("cross_annotation"), record.get("harmonization")])
     identity = dict(**context, mode=mode, stage=EVALUATION_STAGE[mode], protocol=record["protocol"],
                     inventory=record["evaluation_inventory"], validation_inventory=record.get("validation_inventory"),
                     comparison_group=group, source=str(stage / "metrics.json"))
     subsets = record["subsets"]
-    for subset in dict.fromkeys(("all", "day", "dusk", "night", *subsets)):
+    for subset in dict.fromkeys((*REPORT_SUBSETS, *subsets)):
         summary = subsets.get(subset, {})
         status = summary.get("status", "unpublished")
         ap = summary.get("ap", {}) if status == "complete" else {}
         operating = summary.get("operating", {}) if status == "complete" else {}
         latency = summary.get("latency_ms", {}) if status == "complete" else {}
-        evidence.add("detector_evaluation", **identity, subset=subset, status=status,
+        evidence.add("detector_evaluation", **identity, subset=subset, status=status, train_fingerprint=train_fingerprint,
                      images=number(summary.get("images")), objects=number(summary.get("objects")),
                      **{key: number(ap.get(key)) for key in ("mAP50", "mAP50-95")},
                      **{key: number(operating.get(key)) for key in ("precision", "recall", "f1", "count_mae")},
@@ -226,6 +271,31 @@ def collect_evaluation(evidence, context, stage, record):
             for x, y in zip(recall, precision):
                 evidence.add("detector_pr", **identity, subset=subset, species=species, iou=0.50,
                              recall=number(x), precision=number(y))
+
+
+def collect_comparisons(evidence):
+    groups = defaultdict(list)
+    for row in evidence.rows["detector_evaluation"]:
+        if row["subset"] not in REPORT_SUBSETS or row["mode"] not in {"validation", "test"}:
+            continue
+        base = (row["comparison_group"], row["subset"])
+        if row["experiment"] in REPORT_ARMS:
+            groups[("experiment", row["detector"], *base)].append(row)
+        if row["detector"] in REPORT_MODELS:
+            groups[("architecture", row["experiment"], row["train_fingerprint"] or row["run"], *base)].append(row)
+    for key, rows in groups.items():
+        comparison, axis = key[:2]
+        variants = REPORT_ARMS if comparison == "experiment" else REPORT_MODELS
+        field = "experiment" if comparison == "experiment" else "detector"
+        for variant in variants:
+            matches = [row for row in rows if row[field] == variant]
+            if not matches:
+                scope = {key: rows[0][key] for key in ("dataset", "profile", "seed", "isolation", "stage", "mode",
+                                                       "protocol", "inventory", "comparison_group", "subset")}
+                scope["detector" if comparison == "experiment" else "experiment"] = axis
+                matches = [{**scope, field: variant, "status": "no_matching_publication"}]
+            for row in matches:
+                evidence.add("detector_comparisons", comparison=comparison, axis=axis, group=digest(key), **row)
 
 
 def collect_historical(evidence, path):
@@ -342,13 +412,16 @@ def collect_scenes(evidence, results, extra):
     roots = sorted({path.resolve() for path in (*results.glob("scene_generation/*"), *extra) if path.is_dir()})
     evidence.roots["scene"] = []
     for root in roots:
-        if not any((root / stage / "_complete.json").is_file() for stage in ("compose", "screen", "compare")):
+        if not any((root / stage / "_complete.json").is_file()
+                   for stage in ("compose", "screen", "compare", "segment", "asset-quality", "review-assets")):
             continue
         evidence.roots["scene"].append(str(root))
         for stage, filename, handler in (
             ("compare", "report.json", scene_comparison), ("screen", "report.json", scene_screening),
             ("compose", "items.json", scene_instances), ("screen", "items.json", scene_instances),
             ("export", "report.json", scene_export),
+            ("segment", "items.json", sam_v1), ("asset-quality", "items.json", sam_v2),
+            ("asset-quality", "report.json", sam_summary), ("usable-assets", "report.json", sam_summary),
         ):
             if not (root / stage / "_complete.json").is_file():
                 continue
@@ -357,6 +430,79 @@ def collect_scenes(evidence, results, extra):
                 handler(evidence, root, stage, str(root / stage / filename), values)
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(root / stage / filename, exc)
+    collect_sam_lineage(evidence)
+
+
+def collect_sam_lineage(evidence):
+    roots = list(map(Path, evidence.roots["scene"]))
+    segments = {}
+    for root in roots:
+        marker = str(root / "segment" / "_complete.json")
+        if marker in evidence.sources:
+            segments[evidence.sources[marker]["sha256"]] = root
+    if not segments:
+        return
+    for root in roots:
+        reuse, quality = root / "reuse", root / "asset-quality"
+        if not all((stage / "_complete.json").is_file() for stage in (reuse, quality)):
+            continue
+        try:
+            lineage = evidence.published(reuse, "items.json")
+            original = segments.get(lineage["source_checksums"]["segment"])
+            if original is None:
+                evidence.issue(reuse, "The V1 segmentation publication referenced by V2 is unavailable")
+                continue
+            before = {row["id"]: row for row in evidence.published(original / "segment", "items.json")}
+            after = evidence.published(quality, "items.json")
+            for item in after:
+                previous = before[item["id"]]
+                if item["source_image_id"] != previous["source"]["image_id"]:
+                    raise ValueError(f"V1 and V2 source IDs differ for {item['id']}")
+            for item in after:
+                previous = before[item["id"]]
+                evidence.add("sam_lineage", run=str(root), v1_run=str(original), asset_id=item["id"],
+                             category=item["category"], illumination=item["illumination"],
+                             sam_score=number(previous.get("quality_score")),
+                             mask_box_iou=number(previous["quality"].get("mask_box_iou")),
+                             mask_inside_box=number(previous["quality"].get("mask_inside_box")),
+                             v1_structural_flags=len(previous["quality"]["flags"]), v2_eligible=int(item["eligible"]),
+                             v2_holes=number(item["measurements"].get("holes")),
+                             v2_fragments=number(item["measurements"].get("fragments")),
+                             v2_warnings=len(item["warnings"]), source=str(quality / "items.json"),
+                             v1_source=str(original / "segment" / "items.json"), lineage_source=str(reuse / "items.json"))
+        except ARTIFACT_ERRORS as exc:
+            evidence.issue(quality, exc)
+
+
+def sam_v1(evidence, root, stage, source, items):
+    flagged = 0
+    for item in items:
+        flags = item["quality"]["flags"]
+        flagged += bool(flags)
+        values = {**item["quality"], "sam_score": item.get("quality_score"), "structural_flags": len(flags)}
+        for metric, value in flatten(values):
+            evidence.add("sam_quality", run=str(root), stage=stage, cohort="V1 SAM candidates", asset_id=item["id"],
+                         category=item["class"], illumination=item["source"].get("illumination"),
+                         metric=metric, value=value, source=source)
+    for metric, value in (("candidates", len(items)), ("unflagged", len(items)-flagged), ("flagged", flagged)):
+        evidence.add("sam_quality", run=str(root), stage=stage, cohort="V1 SAM candidates", metric=metric,
+                     value=value, source=source)
+
+
+def sam_v2(evidence, root, stage, source, items):
+    for item in items:
+        measurements = {**item["measurements"], "eligible": int(item["eligible"]),
+                        "exclusion_reasons": len(item["reasons"]), "warnings": len(item["warnings"])}
+        for metric, value in flatten(measurements):
+            evidence.add("sam_quality", run=str(root), stage=stage, cohort="V1-approved cutouts screened by V2",
+                         asset_id=item["id"], category=item["category"], illumination=item["illumination"],
+                         metric=metric, value=value, source=source)
+
+
+def sam_summary(evidence, root, stage, source, report):
+    cohort = ("V1-approved cutouts screened by V2" if stage == "asset-quality" else "V2 anatomy review decisions")
+    for metric, value in flatten(report):
+        evidence.add("sam_quality", run=str(root), stage=stage, cohort=cohort, metric=metric, value=value, source=source)
 
 
 def scene_comparison(evidence, root, stage, source, values):
@@ -441,14 +587,18 @@ def main(argv=None):
     parser.add_argument("--scene-run", type=Path, action="append", default=[], help="Extra scene run directory")
     parser.add_argument("--output", type=Path, required=True, help="New report directory")
     parser.add_argument("--dpi", type=int, default=300, help="PNG resolution (default 300)")
+    parser.add_argument("--samples-per-stage", type=int, default=4, help="Sample images per publication (0 disables)")
     args = parser.parse_args(argv)
     output = args.output.resolve()
     if output.exists() or args.dpi < 150:
         parser.error("Choose a new output directory and at least 150 DPI")
+    if not 0 <= args.samples_per_stage <= 20:
+        parser.error("Choose between 0 and 20 samples per publication")
 
     results = args.results.resolve()
-    evidence = Evidence()
+    evidence = Evidence(args.samples_per_stage)
     collect_detectors(evidence, results, args.detector_root)
+    collect_comparisons(evidence)
     collect_historical(evidence, ROOT / "docs" / "baseline_comparison.csv")
     collect_gan(evidence, results, args.gan_root)
     collect_scenes(evidence, results, args.scene_run)
@@ -461,26 +611,43 @@ def main(argv=None):
             if str(candidate.resolve()) not in evidence.roots[kind]:
                 evidence.issue(candidate, f"No recognized {kind} root")
 
+    from .report_evidence_media import collect_samples
     from .report_evidence_plots import Charts
 
-    code = {path.name: checksum(path) for path in (Path(__file__), Path(__file__).with_name("report_evidence_plots.py"))}
-    signature = digest([evidence.sources, code, args.dpi])
+    if evidence.sample_limit:
+        collect_samples(evidence)
+
+    modules = ("report_evidence.py", "report_evidence_plots.py", "report_evidence_media.py", "report_rtdetr.py",
+               "demo_artifacts.py", "scene_generation/storage.py")
+    code = {name: checksum(Path(__file__).parent / name) for name in modules}
+    signature = digest([evidence.sources, code, args.dpi, evidence.sample_limit])
     with publish(output, signature) as stage:
         products = {}
+        for row in evidence.rows["sample_images"]:
+            target = stage / row["output"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(evidence.samples[row["output"]])
+            products[row["output"]] = {"image": row["kind"], "sources": [row["source"], row["provenance"]]}
+        if audits := evidence.coverage.get("rtdetr_diagnostics"):
+            write_json(stage / "rtdetr_diagnostics.json", audits)
+            products["rtdetr_diagnostics.json"] = {"runs": len(audits), "sources": sorted({
+                source for audit in audits for source in audit["sources"]})}
         for name, rows in evidence.rows.items():
             filename = f"{name}.csv"
             with (stage / filename).open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=TABLES[name].split())
                 writer.writeheader()
                 writer.writerows(rows)
-            products[filename] = {"rows": len(rows), "sources": sorted({row["source"] for row in rows})}
+            products[filename] = {"rows": len(rows), "sources": sorted({value for row in rows for key, value in row.items()
+                                  if value and (key == "source" or key.endswith("_source") or key in {"sample_manifest", "provenance"})})}
         charts = Charts(stage, args.dpi)
         charts.render(evidence.rows)
         products.update(charts.products)
         for filename, item in products.items():
             item["sha256"] = checksum(stage / filename)
         write_json(stage / "evidence_manifest.json", dict(
-            schema=1, results=str(results), png_dpi=args.dpi, collector_sha256=code, matplotlib=charts.version,
+            schema=2, results=str(results), png_dpi=args.dpi, samples_per_stage=evidence.sample_limit,
+            collector_sha256=code, matplotlib=charts.version,
             roots=evidence.roots, sources=evidence.sources, coverage=evidence.coverage, issues=evidence.issues,
             outputs=products, empty_tables=[name for name, rows in evidence.rows.items() if not rows]))
     print(f"Wrote {len(products)} report files to {output}. See evidence_manifest.json for coverage and issues.")

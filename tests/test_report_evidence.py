@@ -5,8 +5,11 @@ import shutil
 
 from PIL import Image
 import pytest
+import yaml
 
-from src.report_evidence import Evidence, collect_detectors, collect_gan, main
+from src.report_evidence import Evidence, collect_comparisons, collect_detectors, collect_gan, collect_scenes, main
+from src.report_evidence_plots import Charts
+from src.report_rtdetr import audit
 from src.scene_generation.storage import checksum, publish, read_json, write_json
 from test_demo_app import published  # noqa: F401
 
@@ -37,9 +40,11 @@ def test_detector_roots_history_and_linked_evaluations(published):
                            "ap": {"mAP50": .25, "classes": {"elephant": {"AP50": .25, "AP50-95": None}},
                                   "pr_curves": {"elephant": {"recall": [0., 1.], "precision": [.5, 0.]}}},
                        }, "dusk": {"status": "unavailable", "images": 0, "objects": 0}}))
+            (stage / "overlays").mkdir()
+            Image.new("RGB", (16, 9), "green").save(stage / "overlays/frame.jpg")
     corrupt = main_root / "serengeti/D/seed_42/pilot/yolov8m/evaluate_validation/metrics.json"
     corrupt.write_text("{}", encoding="utf-8")
-    evidence = Evidence()
+    evidence = Evidence(2)
     collect_detectors(evidence, published.results, [])
     assert set(evidence.roots["detector"]) == {str(main_root), str(handoff)}
     assert evidence.roots["handoff"] == [str(handoff.parent)]
@@ -55,6 +60,12 @@ def test_detector_roots_history_and_linked_evaluations(published):
     assert len({r["comparison_group"] for r in rows}) == 2
     assert len(evidence.rows["detector_pr"]) == 4
     assert all(r["AP50-95"] is None for r in evidence.rows["detector_per_class"])
+    first = next(row for row in evidence.rows["detector_epoch_endpoints"] if row["experiment"] == "C_V1")
+    assert first["epoch_1"] == .6 and first["final"] == .5 and first["final_recorded_epoch"] == 2
+    assert {r["scope"] for r in evidence.rows["sample_images"]} == {"validation", "test"}
+    for sample in evidence.rows["sample_images"]:
+        assert sample["kind"] == "annotated_predictions"
+        assert sample["width"] == 16 and sample["height"] == 9
 
 
 def test_gan_matching_uses_reference_inventory_and_omits_incomplete(tmp_path):
@@ -122,3 +133,85 @@ def test_cli_reports_missing_values_scene_diagnostics_and_png_provenance(tmp_pat
     assert manifest["outputs"][plot.name]["sources"] == [str(scene / "compare/report.json")]
     with pytest.raises(SystemExit):
         main(["--results", str(results), "--output", str(out)])
+
+
+def test_comparisons_require_inventory_and_training_scope(tmp_path):
+    evidence = Evidence()
+    base = dict(dataset="serengeti", profile="pilot", seed=42, isolation="Leakage-screened", mode="validation",
+                stage="standalone_validation", subset="night", protocol="COCO", inventory="matched-validation",
+                comparison_group="test-scope", status="complete", source="fixture", **{"mAP50": .25})
+    for arm, model, train, scope in (("A", "yolov8m", "train-a", "test-scope"),
+                                      ("B", "yolov8m", "train-b", "test-scope"),
+                                      ("A", "rtdetr_l", "train-a", "test-scope"),
+                                      ("A", "fasterrcnn_r50_fpn", "different", "test-scope"),
+                                      ("C_V1", "yolov8m", "train-c", "different-validation")):
+        evidence.add("detector_evaluation", **{**base, "comparison_group": scope}, experiment=arm, detector=model,
+                     run=f"{arm}/{model}", train_fingerprint=train)
+    collect_comparisons(evidence)
+    rows = evidence.rows["detector_comparisons"]
+    arm = next(r for r in rows if r["comparison"] == "experiment" and r.get("run") == "A/yolov8m")
+    arch = next(r for r in rows if r["comparison"] == "architecture" and r.get("run") == "A/yolov8m")
+    assert {r["run"] for r in rows if r["group"] == arm["group"] and r.get("run")} == {"A/yolov8m", "B/yolov8m"}
+    assert {r["run"] for r in rows if r["group"] == arch["group"] and r.get("run")} == {"A/yolov8m", "A/rtdetr_l"}
+    missing = next(r for r in rows if r["group"] == arch["group"] and r["detector"] == "fasterrcnn_r50_fpn")
+    assert missing["status"] == "no_matching_publication" and "mAP50" not in missing
+    charts = Charts(tmp_path, 150)
+    charts.comparison_plots(rows)
+    assert len(charts.products) == 2
+
+
+def test_native_rtdetr_diagnostics_audit_saved_args_and_epochs(tmp_path):
+    work = tmp_path / "work"
+    native = work / "native_001"
+    native.mkdir(parents=True)
+    write_json(work / "native_directory.json", {"directory": str(native)})
+    args = {"data": "/dgx/prepared/dataset.yaml", "seed": 42, "epochs": 8, "warmup_bias_lr": .1, "lr0": .0001}
+    (native / "args.yaml").write_text(yaml.safe_dump(args), encoding="utf-8")
+    metrics = "metrics/mAP50(B)"
+    csv_path = native / "results.csv"
+    csv_path.write_text(f" epoch,{metrics},train/giou_loss,lr/pg0\n1,.1,4,.08\n8,.2,3,.00001\n", encoding="utf-8")
+    history = {1: dict(epoch=1, **{metrics: .1, "train/giou_loss": 4, "lr/pg0": .08}),
+               8: dict(epoch=8, **{metrics: .2, "train/giou_loss": 3, "lr/pg0": .00001})}
+    evidence = Evidence()
+    training = {"settings": {"data_yaml": args["data"], "seed": 42, "epochs": 8}, "backend_versions": {}}
+    audit(evidence, tmp_path, training, history)
+    audit_row, = evidence.coverage["rtdetr_diagnostics"]
+    assert audit_row["native_history"] == "matches_published_history"
+    assert audit_row["native_arguments"]["warmup_bias_lr"] == .1
+    assert audit_row["metrics"][metrics]["peak_epoch"] == 8
+    assert audit_row["metrics"]["lr/pg0"]["epoch_1"] == .08
+    csv_path.write_text(f"epoch,{metrics}\n8,.9\n", encoding="utf-8")
+    other = Evidence()
+    audit(other, tmp_path, training, history)
+    assert other.coverage["rtdetr_diagnostics"][0]["native_history"] == "unavailable"
+
+
+def test_media_and_sam_join_follow_saved_lineage(tmp_path):
+    results = tmp_path / "results"
+    root = results / "scene_generation"
+    v1, v2 = root / "v1", root / "v2"
+    instance = dict(id="asset", source={"image_id": "source-a", "illumination": "ir"},
+                    **{"class": "elephant"}, quality={"flags": [], "mask_box_iou": .7})
+    with publish(v1 / "segment", "seg") as stage:
+        write_json(stage / "items.json", [instance])
+    with publish(v2 / "reuse", "reuse") as stage:
+        write_json(stage / "items.json", {"source_checksums": {"segment": checksum(v1 / "segment/_complete.json")}})
+    with publish(v2 / "asset-quality", "quality") as stage:
+        write_json(stage / "items.json", [dict(id="asset", source_image_id="source-a", category="elephant",
+                   illumination="ir", eligible=False, measurements={"holes": .2}, warnings=[], reasons=["hole"])])
+        write_json(stage / "report.json", {"approved_input_count": 1, "eligible_count": 0})
+    with publish(v2 / "review-assets", "review") as stage:
+        Image.new("RGB", (10, 8), "blue").save(stage / "sheet_001.jpg")
+        Image.new("RGB", (10, 8), "red").save(stage / "sheet_002.jpg")
+    (v2 / "review-assets" / "sheet_002.jpg").write_bytes(b"tampered")
+    from src.report_evidence_media import collect_samples
+
+    evidence = Evidence(2)
+    collect_scenes(evidence, results, [])
+    collect_samples(evidence)
+    pair, = evidence.rows["sam_lineage"]
+    assert pair["mask_box_iou"] == .7 and pair["v2_eligible"] == 0 and pair["v2_holes"] == .2
+    sample, = evidence.rows["sample_images"]
+    assert sample["sha256"] == checksum(v2 / "review-assets" / "sheet_001.jpg")
+    assert evidence.samples[sample["output"]] == (v2 / "review-assets" / "sheet_001.jpg").read_bytes()
+    assert any("checksum" in item["detail"] for item in evidence.issues)

@@ -3,14 +3,19 @@
 from collections import defaultdict
 from pathlib import Path
 import re
+from textwrap import fill
 
 import matplotlib
+from PIL import Image
 
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
-from .report_evidence import grouped
+from .report_evidence import REPORT_ARMS, REPORT_MODELS, grouped
 from .scene_generation.storage import digest
+
+
+MODEL_NAMES = dict(yolov8m="YOLOv8m", fasterrcnn_r50_fpn="Faster R-CNN R50-FPN", rtdetr_l="RT-DETR-L")
 
 
 class Charts:
@@ -29,8 +34,8 @@ class Charts:
         plt.close(fig)
         self.products[filename] = {"figure": name, "identity": identity,
                                    "sources": sorted({source for row in rows for key, source in row.items()
-                                                      if key in {"source", "inference_source", "sample_manifest"}
-                                                      and source})}
+                                                      if source and (key == "source" or key.endswith("_source")
+                                                                     or key in {"sample_manifest", "provenance"})})}
 
     def bars(self, name, identity, title, xlabel, rows, label, value, limits=None):
         data = [row for row in rows if row.get(value) is not None]
@@ -61,16 +66,24 @@ class Charts:
         self.detectors(tables)
         self.gan(tables)
         self.scenes(tables)
+        self.sample_plates(tables["sample_images"])
 
     def detectors(self, tables):
         for (run,), rows in grouped(tables["detector_training"], "run"):
             name = detector_name(rows[0])
-            validation = [r for r in rows if r["metric"].startswith("metrics/") or "mAP" in r["metric"]]
+            validation = [{**r, "display_metric": ap_label(r["metric"])} for r in rows if "mAP" in r["metric"]]
             losses = [r for r in rows if "loss" in r["metric"].lower()]
             self.lines("trainer_validation", (name, run), f"Training-time validation · {name}\n{rows[0]['evaluator']}",
-                       "Epoch", "Score", validation, "metric", "epoch", "value", limits=(0, 1.02))
+                       "Epoch", "Average precision", validation, "display_metric", "epoch", "value", limits=(0, 1.02))
             self.lines("trainer_loss", (name, run), f"Detector loss · {name}", "Epoch", "Reported loss",
                        losses, "metric", "epoch", "value")
+            if rows[0]["detector"] == "rtdetr_l":
+                learning_rates = [r for r in rows if r["metric"].startswith("lr/")]
+                self.lines("rtdetr_learning_rate", (name, run), f"RT-DETR learning rate · {name}",
+                           "Epoch", "Learning rate", learning_rates, "metric", "epoch", "value")
+        self.endpoint_plots(tables["detector_epoch_endpoints"])
+        self.trainer_comparisons(tables["detector_epoch_endpoints"])
+        self.comparison_plots(tables["detector_comparisons"])
         for (run, mode), rows in grouped(tables["detector_evaluation"], "run", "stage"):
             name = detector_name(rows[0])
             mode_name = mode.replace("_", " ").capitalize()
@@ -101,6 +114,72 @@ class Charts:
         for (split,), rows in grouped(tables["detector_historical"], "split"):
             self.bars("historical", (split,), f"Historical Ultralytics baseline · {split}", "mAP50–95",
                       rows, lambda r: r["experiment"], "mAP50-95", (0, 1.02))
+
+    def endpoint_plots(self, rows):
+        for (run,), items in grouped(rows, "run"):
+            scores = [row for row in items if "mAP" in row["metric"]]
+            if not any(row[key] is not None for row in scores for key in ("epoch_1", "final")):
+                continue
+            fig, ax = plt.subplots(figsize=(7.5, 4.4))
+            for field, label, offset, color in (("epoch_1", "Epoch 1", -.18, "#227288"),
+                                                ("final", f"Final recorded epoch ({items[0]['final_recorded_epoch']})",
+                                                 .18, "#b26237")):
+                points = [(i + offset, row[field]) for i, row in enumerate(scores) if row[field] is not None]
+                if points:
+                    x, y = zip(*points)
+                    bars = ax.bar(x, y, width=.34, label=label, color=color)
+                    ax.bar_label(bars, fmt="%.3f", padding=2)
+            name = detector_name(items[0])
+            ax.set(xticks=range(len(scores)), xticklabels=[ap_label(row["metric"]) for row in scores],
+                   ylim=(0, 1.1), ylabel="Average precision", title=f"Trainer validation · {name}")
+            ax.legend(fontsize=8)
+            ax.grid(axis="y", alpha=.2)
+            self.save(fig, "detector_epoch_endpoints", (name, run), scores)
+
+    def comparison_plots(self, rows):
+        for (comparison, axis, group), items in grouped(rows, "comparison", "axis", "group"):
+            field = "experiment" if comparison == "experiment" else "detector"
+            variants = REPORT_ARMS if comparison == "experiment" else REPORT_MODELS
+            first = items[0]
+            subset = "overall" if first["subset"] == "all" else first["subset"]
+            stage = first["stage"].replace("_", " ").capitalize()
+            context = f"{first['dataset']} · {first['profile']} · seed {first['seed']}"
+            for metric in ("mAP50", "mAP50-95"):
+                measured = [row for row in items if row.get(metric) is not None]
+                if len({row[field] for row in measured}) < 2:
+                    continue
+                counts = defaultdict(int)
+                for row in measured:
+                    counts[row[field]] += 1
+                def label(row):
+                    tag = MODEL_NAMES.get(row[field], row[field])
+                    if "run" not in row:
+                        return f"{tag} (unavailable)"
+                    return f"{tag} [{digest(row['run'])[:6]}]" if counts[row[field]] > 1 else tag
+
+                names = {row[field] for row in measured}
+                for variant in variants:
+                    if variant not in names:
+                        # An empty bar position records missing evidence without plotting zero.
+                        measured.append({field: variant, metric: float("nan")})
+                measured.sort(key=lambda row: variants.index(row[field]))
+                caption = f"{stage} · {subset} · {MODEL_NAMES.get(axis, axis)}\n{context} · inventory {first['inventory'][:10]}"
+                self.bars(f"detector_compare_{comparison}", (axis, first["stage"], subset, metric, group), caption,
+                          f"COCO {ap_label(metric)}", measured, label, metric, (0, 1.02))
+
+    def trainer_comparisons(self, rows):
+        measured = [row for row in rows if row["experiment"] in REPORT_ARMS and row["validation_fingerprint"]
+                    and "mAP" in row["metric"] and row["final"] is not None]
+        for key, items in grouped(measured, "dataset", "detector", "profile", "seed", "isolation", "evaluator",
+                                  "validation_fingerprint", "final_recorded_epoch", "metric"):
+            if len({r["experiment"] for r in items}) < 2:
+                continue
+            dataset, detector, profile, seed, _, evaluator, inventory, epoch, metric = key
+            caption = (f"Training-time validation · {MODEL_NAMES[detector]} · epoch {epoch}\n"
+                       f"{dataset} · {profile} · seed {seed} · {evaluator} · inventory {inventory[:10]}")
+            self.bars("trainer_compare_experiment", (detector, profile, seed, epoch, metric, digest(key)), caption,
+                      ap_label(metric), sorted(items, key=lambda row: REPORT_ARMS.index(row["experiment"])),
+                      lambda r: f"{r['experiment']} [{digest(r['run'])[:6]}]", "final", (0, 1.02))
 
     def gan(self, tables):
         comparisons = defaultdict(list)
@@ -137,10 +216,28 @@ class Charts:
         for (run, segment), rows in grouped(tables["gan_loss"], "run", "segment"):
             points = {pair: index for index, pair in enumerate(sorted({(r["epoch"], r["iteration"]) for r in rows}), 1)}
             plotted = [{**r, "update": points[r["epoch"], r["iteration"]]} for r in rows]
-            self.lines("gan_loss", (short_path(run), segment, run), f"CycleGAN training loss · {short_path(run)}",
-                       "Logged update within segment", "Reported loss", plotted, "metric", "update", "value")
+            for family, label, series in (
+                ("generator", "Generator adversarial", [r for r in plotted if r["metric"].startswith("G_")]),
+                ("discriminator", "Discriminator", [r for r in plotted if r["metric"].startswith("D_")]),
+                ("other", "Other recorded terms", [r for r in plotted if not r["metric"].startswith(("G_", "D_"))]),
+            ):
+                self.lines(f"gan_loss_{family}", (short_path(run), segment, run),
+                           f"CycleGAN · {label} loss · {short_path(run)}", "Logged update within segment",
+                           "Reported loss", series, "metric", "update", "value")
 
     def scenes(self, tables):
+        summaries = [r for r in tables["sam_quality"] if "asset_id" not in r and "/" not in r["metric"]]
+        for (run,), rows in grouped(summaries, "run"):
+            self.bars("sam_quality", (Path(run).name, run), f"SAM cutout quality gates · {Path(run).name}",
+                      "Published count", rows, sam_label, "value")
+        for (run, original), rows in grouped(tables["sam_lineage"], "run", "v1_run"):
+            bars = [dict(label="V1 · no structural flags", count=sum(row["v1_structural_flags"] == 0 for row in rows)),
+                    dict(label="V2 · passes cutout screening", count=sum(row["v2_eligible"] for row in rows))]
+            fig, ax = plt.subplots(figsize=(8.5, 3.4))
+            ax.barh([row["label"] for row in bars], [row["count"] for row in bars], color=["#227288", "#b26237"])
+            ax.set(xlabel="Cutouts", xlim=(0, len(rows)*1.05), title=f"Same V1 cutouts checked by V2 · n={len(rows)}")
+            ax.invert_yaxis()
+            self.save(fig, "sam_v1_v2_lineage", (Path(run).name, original, run), rows)
         comparisons = [row for row in tables["scene_comparison"] if row["cohort"] in {"pipeline", "measurable_rendered"}
                        and row["metric"] == row["dimension"]]
         for (run, cohort), rows in grouped(comparisons, "run", "cohort"):
@@ -172,9 +269,37 @@ class Charts:
                 ax.grid(alpha=.2)
                 self.save(fig, f"scene_{x}", (Path(run).name, cohort, run), data)
 
+    def sample_plates(self, rows):
+        for (kind, run, scope), images in grouped(rows, "kind", "run", "scope"):
+            if kind not in {"annotated_predictions", "scene_examples"}:
+                continue
+            columns = min(2, len(images))
+            height = (len(images)+columns-1)//columns
+            fig, axes = plt.subplots(height, columns, figsize=(5.8*columns, 4.3*height), squeeze=False)
+            for ax in axes.flat:
+                ax.axis("off")
+            for ax, row in zip(axes.flat, images):
+                with Image.open(self.output / row["output"]) as picture:
+                    ax.imshow(picture.convert("RGB"))
+                ax.set_title(fill(row["image_id"], width=52), fontsize=9)
+            caption = images[0]["label"] if kind == "annotated_predictions" else f"{Path(run).name} · {scope}"
+            if kind == "annotated_predictions":
+                caption += "\nGreen = ground truth · Orange = predicted"
+            fig.suptitle(caption)
+            self.save(fig, kind, (Path(run).name, scope, run), images)
+
 
 def detector_name(row):
-    return f"{row['experiment']} {row['detector']} · {row['profile']} seed {row['seed']}"
+    return f"{row['experiment']} {MODEL_NAMES[row['detector']]} · {row['profile']} seed {row['seed']}"
+
+
+def ap_label(key):
+    return "mAP50–95" if "50-95" in key else "mAP50"
+
+
+def sam_label(row):
+    stage = {"segment": "V1 candidates", "asset-quality": "V2 on V1-approved cutouts", "usable-assets": "V2 anatomy review"}
+    return f"{stage[row['stage']]} · {row['metric'].replace('_', ' ')}"
 
 
 def short_path(path):
