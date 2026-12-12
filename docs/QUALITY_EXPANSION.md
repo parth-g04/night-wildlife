@@ -86,7 +86,7 @@ cp -n "$VAL/visual_review.template.csv" "$REVIEW/${STYLE}_e${EPOCH}_preservation
 
 ## 3. Run matched RT-DETR F/G and a real-night baseline
 
-Use the **exact YAML of the completed 30-epoch YOLO arms** as `BASE_CFG` and its registered run root as `AUG_ROOT`. The planner reconstructs canonical prepared views for the new root and verifies exact fingerprints against the existing prepared F/G receipts before training. It uses the corrected published D RT-DETR settings and the original pretrained weight hash. The N arm must match the exact real-row subset of F. If reconstruction or eligibility differs, preparation fails; retain the old views and reconcile the input paths and receipts. The same validation and test membership checks apply to expanded plans, and only the training cap changes.
+Use the **exact YAML of the completed 30-epoch YOLO arms** as `BASE_CFG` and its registered run root as `AUG_ROOT`. The planner reconstructs canonical prepared views for the new root and verifies exact fingerprints against the existing prepared F/G receipts before training. It uses the corrected published D RT-DETR settings and the original pretrained weight hash. N is prepared directly from F’s real training rows and exact validation and test lists. It checks the original leakage receipts, preserves row provenance, and verifies the prepared image and label bytes against F. The same validation and test membership checks apply to expanded plans, and only the training cap changes. [Recover the failed N preparation](NIGHT_CONTROL_RECOVERY.md)
 
 ```bash
 DETECTORS=results/detector_experiments

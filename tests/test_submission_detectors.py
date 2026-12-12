@@ -7,6 +7,9 @@ import pytest
 
 from src import submission_detectors as submission
 from src.demo_artifacts import Paths, detector_runtime, discover_detectors, read_gan_v2_release
+from src.detector_night_control import NightControlRunner, membership, verify_control_rows, verify_night_control
+from src.detector_experiments.__main__ import Runner, prepare_view
+from src.detector_experiments.sampling import distribution, sample_experiment
 from src.hardware import check_gpu
 from src.scene_generation.storage import checksum, digest, publish, read_json, write_json
 
@@ -290,8 +293,104 @@ def test_resumed_a_evaluation_then_b_training_retries_idle_compute_process(tmp_p
 def test_matched_night_control_requires_the_same_real_images_and_labels():
     real = dict(id="camera1", kind="real", source_sha256="image-a", label_sha256="label-a")
     synthetic = dict(id="rendered", kind="scenes", source_sha256="image-b", label_sha256="label-b")
-    submission.verify_night_control([real], [synthetic, real])
+    verify_night_control([real], [synthetic, real])
     with pytest.raises(ValueError, match="different membership"):
-        submission.verify_night_control([{**real, "label_sha256": "different"}], [synthetic, real])
+        verify_night_control([{**real, "label_sha256": "different"}], [synthetic, real])
     with pytest.raises(ValueError, match="different membership"):
-        submission.verify_night_control([real, synthetic], [synthetic, real])
+        verify_night_control([real, synthetic], [synthetic, real])
+
+
+@pytest.mark.parametrize("failure", [None, "changed_holdout", "leakage"])
+def test_submission_reconstructs_exact_f_view_without_sampling(tmp_path, monkeypatch, failure):
+    from PIL import Image
+    import yaml
+    from test_detector_experiments import row
+
+    images = tmp_path / "source"
+    images.mkdir()
+
+    def record(key, split="train", kind="real"):
+        result = row(key, split, kind=kind)
+        image, label = images / f"{key}.png", images / f"{key}.txt"
+        Image.new("RGB", (100, 80), (len(key)*8, len(split)*16, len(kind)*20)).save(image)
+        label.write_text("0 .5 .5 .4 .4\n", encoding="utf-8")
+        return dict(result, location=f"camera-{split}", image=str(image), label=str(label),
+                    source_sha256=checksum(image), label_sha256=checksum(label), review={"origin": key})
+
+    real = [record("one"), record("two")]
+    validation, test, scene = record("val", "val"), record("test", "test"), record("synthetic", kind="scenes")
+    held = {"serengeti": {"val": digest(membership([validation])), "test": digest(membership([test]))}}
+    config = yaml.safe_load((submission.ROOT / "configs/detector_experiments.yaml").read_text(encoding="utf-8"))
+    config["experiments"]["N"] = {"real": ["night"]}
+    config["sampling"].update(pilot_train=1, pilot_val=1)
+    independently_sampled = sample_experiment(config, config["experiments"]["N"], [*real, validation, test], [], 42, "pilot")
+    f_real = next(item for item in real if item not in independently_sampled["train"])
+    if failure == "leakage":
+        validation["pixel_sha256"] = f_real["pixel_sha256"]
+    selected = {"train": [f_real, scene], "val": [validation], "test": [test]}
+    with pytest.raises(ValueError, match="different membership"):
+        verify_night_control(independently_sampled["train"], selected["train"])
+
+    scene_config = yaml.safe_load((submission.ROOT / config["scene_config"]).read_text(encoding="utf-8"))
+    split_manifest = tmp_path / "splits.csv"
+    split_manifest.write_text("fixture", encoding="utf-8")
+    scene_config["datasets"]["serengeti"]["split_manifest"] = str(split_manifest)
+    scene_path = tmp_path / "scene.yaml"
+    scene_path.write_text(yaml.safe_dump(scene_config), encoding="utf-8")
+    classes = scene_config["datasets"]["serengeti"]["classes"]
+    annotation = config["datasets"]["serengeti"]["annotation"]
+
+    def prepared(path, arm, items, synth):
+        recipe = {"inputs": {"eligibility": "fixture", "split_manifests": {"serengeti": checksum(split_manifest)}}}
+        with publish(path, "fixture", recipe=recipe) as stage:
+            prepare_view(items, stage, path, classes, "copy")
+            write_json(stage / "composition.json", {"dataset": "serengeti", "annotation": annotation, "seed": 42,
+                       "profile": "pilot", "arm": config["experiments"][arm], "eligibility": {"sampled_synthetic": synth},
+                       "split_fingerprints": {split: digest(membership(rows)) for split, rows in items.items()},
+                       "splits": {split: distribution(rows, classes) for split, rows in items.items()}})
+            write_json(stage / "exclusions.json", {"held_out_fingerprints": held, "sampled_synthetic": synth,
+                       "sampled_held_out_fingerprints": held["serengeti"]})
+
+    f_path = tmp_path / "existing-F" / "serengeti/F/seed_42/pilot/prepared"
+    old_n = tmp_path / "failed-N" / "serengeti/N/seed_42/pilot/prepared"
+    prepared(f_path, "F", selected, 1)
+    prepared(old_n, "N", independently_sampled, 0)
+    f_hash, failed_hash = (checksum(path / "_complete.json") for path in (f_path, old_n))
+    n_root = tmp_path / "recovered-N"
+    config.update(output=str(n_root), scene_config=str(scene_path), link_mode="copy")
+    config_path = tmp_path / "control.yaml"
+    weights = tmp_path / "pretrained.pt"
+    weights.write_bytes(b"fixture")
+    config["detectors"]["yolov8m"]["weights"] = str(weights)
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    plan = dict(config_sha256=checksum(config_path), reference=str(f_path), reference_sha256=f_hash,
+                scene_export=None, models={"yolov8m": checksum(weights)}, dataset="serengeti", seed=42, output=str(n_root),
+                arms=["N"], matched_synthetic=None, matched_preparations={"N": {"path": str(f_path), "sha256": f_hash}})
+    write_json(config_path.with_suffix(".plan.json"), plan)
+    monkeypatch.setattr(NightControlRunner, "actual", lambda *_: [*real, validation,
+                        {**test, "source_sha256": "changed"} if failure == "changed_holdout" else test])
+    monkeypatch.setattr(submission, "require_success", lambda _: pytest.fail("N called the independent sampler"))
+    args = SimpleNamespace(config=str(config_path), stage="prepare", device="cpu")
+    n_path = n_root / "serengeti/N/seed_42/pilot/prepared"
+    if failure:
+        with pytest.raises(RuntimeError, match="F-derived N preparation failed"):
+            submission.execute_plan(args)
+        assert not n_path.exists()
+        event, = (n_root / "logs").glob("prepare-*/event.json")
+        message = "held-out inventory changed" if failure == "changed_holdout" else "fail N's leakage check"
+        assert message in read_json(event)["error"]
+        assert checksum(f_path / "_complete.json") == f_hash and checksum(old_n / "_complete.json") == failed_hash
+        return
+
+    submission.execute_plan(args)
+    submission.execute_plan(args)
+    verify_control_rows(submission.publication(n_path, "items.json"), submission.publication(f_path, "items.json"))
+    f_marker, n_marker = (read_json(path / "_complete.json") for path in (f_path, n_path))
+    files = [name for name in n_marker["files"] if name.startswith(("images/", "labels/"))]
+    assert all(n_marker["files"][name] == f_marker["files"][name] for name in files)
+    assert not any("synthetic" in name for name in files)
+    assert submission.publication(n_path, "composition.json")["derived_from_f"]["sha256"] == f_hash
+    options = SimpleNamespace(config=str(config_path), output=str(n_root), dataset="serengeti", experiment="N",
+                              seed=42, profile="pilot", detector="yolov8m", scratch=False, stages=["evaluate"])
+    assert Runner(options).verify(n_path) == checksum(n_path / "_complete.json")
+    assert checksum(f_path / "_complete.json") == f_hash and checksum(old_n / "_complete.json") == failed_hash

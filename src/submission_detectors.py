@@ -17,6 +17,7 @@ import yaml
 
 from .common import ROOT, resolve_repo_path
 from .demo_artifacts import published_document, read_detector_run, read_evaluation
+from .detector_night_control import NightControlRunner, verify_control_rows
 from .detector_experiments.__main__ import Runner
 from .detector_experiments.adapters import dependencies, infer, load_prediction_model
 from .detector_experiments.metrics import evaluator
@@ -58,14 +59,6 @@ def verify_inventory(actual, reference, *, match_train=False):
                    for key, value in reference["held_out_fingerprints"].items())
             or match_train and actual["held_out_fingerprints"] != reference["held_out_fingerprints"]):
         raise ValueError("Prepared membership, annotation protocol or held-out leakage fingerprints differ")
-
-
-def verify_night_control(control, augmented):
-    def membership(rows):
-        return sorted((row["id"], row["source_sha256"], row["label_sha256"]) for row in rows if row["kind"] == "real")
-
-    if any(row["kind"] != "real" for row in control) or membership(control) != membership(augmented):
-        raise ValueError("N and the real portion of F have different membership")
 
 
 def scene_export(path):
@@ -211,6 +204,8 @@ def configure(args):
         plan["expanded_train_cap"] = args.real_train_cap
     if args.match_prepared_root:
         saved = resolve_repo_path(args.match_prepared_root)
+        if output.is_relative_to(saved) or saved.is_relative_to(output) or target.is_relative_to(saved):
+            raise ValueError("Choose an output and config separate from the matched detector root")
         plan["matched_preparations"] = {}
         for arm in args.arms:
             path = saved / args.dataset / ("F" if arm == "N" else arm) / f"seed_{args.seed}" / "pilot" / "prepared"
@@ -220,9 +215,6 @@ def configure(args):
             if arm != "N" and original_composition.get("arm") != cfg["experiments"][arm]:
                 raise ValueError(f"Configured arm differs from the published preparation for {arm}")
             plan["matched_preparations"][arm] = dict(path=str(path), sha256=original["sha256"])
-        if "N" in args.arms:
-            f_path = Path(plan["matched_preparations"]["N"]["path"])
-            cfg["sampling"]["pilot_train"] = sum(row["kind"] == "real" for row in publication(f_path, "items.json")["train"])
     with target.open("x", encoding="utf-8") as file:
         yaml.safe_dump(cfg, file, sort_keys=False)
     plan_path = target.with_suffix(".plan.json")
@@ -381,18 +373,33 @@ def execute_plan(args):
     counts = {}
     for arm in plan["arms"]:
         scope = [*common, "--experiment", arm]
+        saved = plan.get("matched_preparations", {}).get(arm)
+        if arm == "N" and not saved:
+            raise ValueError("Night-only N requires the exact F preparation receipt")
         if args.stage == "prepare":
-            require_success([*scope, "--detector", next(iter(plan["models"])), "prepare"])
+            model = next(iter(plan["models"]))
+            if arm == "N":
+                options = argparse.Namespace(config=str(config), output=str(root), dataset=plan["dataset"], experiment=arm,
+                                             profile="pilot", seed=plan["seed"], detector=model, scratch=False,
+                                             stages=["prepare"])
+                if NightControlRunner(options, saved).execute("prepare"):
+                    raise RuntimeError(f"F-derived N preparation failed. See {root / 'logs'}")
+            else:
+                require_success([*scope, "--detector", model, "prepare"])
         stage = root / plan["dataset"] / arm / f"seed_{plan['seed']}" / "pilot" / "prepared"
         prepared = prepared_receipt(stage)
         verify_inventory(prepared, reference, match_train=arm == "D" and not plan.get("expanded_train_cap"))
-        if saved := plan.get("matched_preparations", {}).get(arm):
+        if saved:
             original = Path(saved["path"])
             original_receipt = prepared_receipt(original)
             if original_receipt["sha256"] != saved["sha256"]:
                 raise ValueError(f"Published reference preparation for {arm} changed")
             if arm == "N":
-                verify_night_control(publication(stage, "items.json")["train"], publication(original, "items.json")["train"])
+                verify_control_rows(publication(stage, "items.json"), publication(original, "items.json"))
+                verify_inventory(prepared, original_receipt)
+                lineage = publication(stage, "composition.json").get("derived_from_f", {})
+                if lineage.get("sha256") != saved["sha256"] or lineage.get("path") != saved["path"]:
+                    raise ValueError("N is missing its F-derived preparation receipt. Use a fresh recovery output")
             else:
                 verify_inventory(prepared, original_receipt, match_train=True)
         train = prepared["splits"]["train"]
