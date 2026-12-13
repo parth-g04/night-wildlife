@@ -252,7 +252,7 @@ def ingest(cfg, review, frames_file, crop_file, output, *, deduplicate=False):
     return summary
 
 
-def filter_duplicates(pool, decisions):
+def filter_duplicates(pool, decisions, *, quarantine=()):
     """Compare source pixels before cropping, with held-out inventory taking precedence."""
     bands = defaultdict(list)
     keep, rejected = [], []
@@ -298,6 +298,8 @@ def filter_duplicates(pool, decisions):
     for key, entry in sorted(pool.items()):
         if key[0].startswith("val_"):
             remember(identify(entry))
+    for key in sorted(quarantine):
+        remember(identify(pool[key]))
     for row in ordered:
         if not row["split"].startswith("train_"):
             continue

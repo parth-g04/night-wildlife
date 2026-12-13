@@ -387,7 +387,7 @@ def infer(cfg, rows, size, checkpoint, output):
                   ["filename", "generated_name", "kind", "brightness", "saturation", "contrast"])
         fields = ["generated_name", "sha256", "decision", "reviewer"] + (["review_token"] if training else [])
         if training and any(row.get("cohort") == "automatically_screened" for row in manifest):
-            fields.extend(("animal_preserved", "boxes_align", "annotations_complete"))
+            fields.extend(("animal_preserved", "boxes_align", "annotations_complete", "animal_identity_verified"))
         write_csv(stage / "preservation_review_template.csv", reviews, fields)
         write_json(stage / "manifest.json", manifest)
         write_json(stage / "inference.json", {"checkpoint": str(checkpoint), "sha256": sha256(checkpoint),

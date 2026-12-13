@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from scripts import gan_screened as cli
+from gan_audit_remediation import build_remediation, remediation_plan
 from gan_geometry import bottom_crop, read_boxes, write_boxes
 from gan_layout_review import (DECISION_FIELDS, build_review, capture_metadata, ingest_layouts, ir_diagnosis,
                                rank_layouts, representative, rescreen_inputs)
@@ -207,6 +208,10 @@ def test_screened_detector_export_requires_explicit_animal_and_box_approval(scre
     with pytest.raises(ValueError, match="explicit animal, box and annotation approval"):
         make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)
     decision.update(animal_preserved="yes", boxes_align="yes", annotations_complete="yes")
+    write_csv(review, [decision], tuple(decision))
+    with pytest.raises(ValueError, match="including animal identity"):
+        make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)
+    decision["animal_identity_verified"] = "yes"
     write_csv(review, [decision], tuple(decision))
     assert make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)["used"] == 1
 
@@ -406,3 +411,64 @@ def test_session_selection_and_ir_receipts(screened, tmp_path):
     assert frame["mixed_style_layout"] is True
     assert frame["matching_signed_sources"] == [str(extra)]
     assert frame["ir_decision_applied_or_reference"] is False
+
+
+def test_audit_remediation_excludes_session_and_duplicates_and_requires_new_peer_audit(screened, tmp_path):
+    cfg, assets, approval, _ = screened
+    subset = cfg["paths"]["subset"]
+    rows = list(read_csv(subset, ("file_name",)))
+    for row in rows:
+        row["sequence_id"] = "affected" if row["file_name"] in {"a.png", "dup.png"} else "other"
+    fields = tuple(rows[0])
+    rows.append({**next(row for row in rows if row["file_name"] == "a.png"), "file_name": "later_duplicate.png", "sequence_id": "later"})
+    write_csv(subset, rows, fields)
+    source, label = assets["a"]
+    shutil.copyfile(source, source.with_name("later_duplicate.png"))
+    shutil.copyfile(label, label.with_name("later_duplicate.txt"))
+    queue = cfg["paths"]["candidates"] / "day.csv"
+    candidate_fields = ("split", "filename")
+    write_csv(queue, [*read_csv(queue, candidate_fields), dict(split="train_day", filename="later_duplicate.png")], candidate_fields)
+    cfg["paths"]["camera_layouts"].write_text(cfg["paths"]["camera_layouts"].read_text(encoding="utf-8")
+                                              + "train_day,later_duplicate.png,A\n", encoding="utf-8")
+
+    dry = tmp_path / "old"
+    run_screen(cfg, dry, approval)
+    audit, observations = tmp_path / "targeted_01", tmp_path / "observations.json"
+    initial = read_json(dry / "targeted_audit/sample.json")
+    write_json(observations, dict(reviewer="Human reviewer", observations=[dict(
+        id=card["id"], illumination="pass", crop="pass", annotations="uncertain" if card["filename"] == "a.png" else "pass",
+        notes="Species obscured" if card["filename"] == "a.png" else "") for card in initial]))
+    ingest_audit(dry, observations, audit)
+    with pytest.raises(ValueError, match="pending or adverse"):
+        audit_clearance(dry, audit, "color")
+
+    review = tmp_path / "remediation"
+    assert build_remediation(cfg, dry, audit, review) == 1
+    assert (review / "original-observations.json").read_bytes() == (audit / "observations.json").read_bytes()
+    issue = read_json(review / "findings.json")[0]
+    triage = tmp_path / "triage.csv"
+    decision = dict(id=issue["id"], annotation_issue="uncertain_species", reviewer="Human reviewer",
+                    investigation_notes="Related sequence shares poor visibility")
+    write_csv(triage, [decision], tuple(decision))
+    plan = remediation_plan(cfg, dry, audit, review, triage, "new")
+    assert {row["filename"] for row in plan["quarantine"]} == {"a.png", "dup.png"}
+    new = tmp_path / "new"
+    report = dry_run(cfg, new, [approval], 3, cli.ROOT / "scripts/gan_screening_audit.html", {}, remediation=plan)
+    assert report["eligible_images"]["day"] == 1
+    decisions = {row["filename"]: row for row in read_json(new / "decisions.json")}
+    assert decisions["later_duplicate.png"]["reason"] == "near_duplicate_of_quarantine"
+    assert decisions["dup.png"]["reason"] == "audit_quarantine"
+    assert next(row for row in read_json(dry / "decisions.json") if row["filename"] == "dup.png")["duplicate_reference"] == "test_day/test.png"
+    new_cards = read_json(new / "targeted_audit/sample.json")
+    assert {card["id"] for card in initial}.isdisjoint(card["id"] for card in new_cards)
+    assert any(card["filename"] == "b.png" and "remediation_same_camera_peer" in card["flags"] for card in new_cards)
+    with pytest.raises(ValueError, match="belongs to a different CPU screen"):
+        audit_clearance(new, audit, "color")
+    with pytest.raises(ValueError, match="Invalid audit observation"):
+        ingest_audit(new, observations, tmp_path / "replayed")
+
+    write_json(observations, dict(reviewer="Human reviewer", observations=[dict(
+        id=card["id"], illumination="pass", crop="pass", annotations="pass") for card in new_cards]))
+    new_audit = tmp_path / "new_audit"
+    ingest_audit(new, observations, new_audit)
+    assert audit_clearance(new, new_audit, "color")

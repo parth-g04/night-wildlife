@@ -61,6 +61,8 @@ def main():
         summary = ingest_layouts(cfg, dry, review, args.decisions, approval)
         print(f"Published {summary['approved_layouts']} geometry-only approvals in {approval}.")
         return
+    if (dry / "remediation.json").is_file():
+        raise ValueError("Use the audit remediation rescreen to carry forward this study's quarantine")
     new_study = output_path(results, safe_id(args.new_study_id))
     if new_study.exists():
         raise FileExistsError(f"Choose a fresh study ID. Existing study retained at {new_study}")

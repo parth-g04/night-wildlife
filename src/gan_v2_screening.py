@@ -199,7 +199,7 @@ def candidate_row(entry, source, queue, assigned, rules, verified):
     return row
 
 
-def screen_inventory(pool, assets, candidates, assigned, rules, verified, observations):
+def screen_inventory(pool, assets, candidates, assigned, rules, verified, observations, quarantine=None):
     rows = [candidate_row(pool[key], assets[key], queue, assigned, rules, verified.get(key))
             for key, queue in sorted(candidates.items())]
     night_styles = defaultdict(set)
@@ -221,12 +221,19 @@ def screen_inventory(pool, assets, candidates, assigned, rules, verified, observ
         val_rules[group[1]].add(fraction)
     if any(len(values) > 1 for values in val_rules.values()):
         raise ValueError("A verified validation layout has multiple crop fractions. Disambiguate its camera layouts.")
-    decisions = [row for row in rows if row["reason"] is None] + reference
-    retained, duplicates = filter_duplicates(pool, decisions)
     index = {key_of(row): row for row in rows}
+    for key, evidence in (quarantine or {}).items():
+        row = index[key]
+        if any(row[field] != evidence[field] for field in ("image_sha256", "label_sha256")):
+            raise ValueError(f"Audit quarantine no longer matches the source asset: {key}")
+        row.update(pre_quarantine_reason=row["reason"], reason="audit_quarantine", quarantine=evidence["triggers"])
+    decisions = [row for row in rows if row["reason"] is None] + reference
+    retained, duplicates = filter_duplicates(pool, decisions, quarantine=[key for key in (quarantine or {}) if index[key]["features"]])
     for duplicate in duplicates:
         if key_of(duplicate) in index:
-            index[key_of(duplicate)].update(reason="near_duplicate", duplicate_reference=duplicate["reference"])
+            source = tuple(duplicate["reference"].split("/", 1))
+            reason = "near_duplicate_of_quarantine" if source in (quarantine or {}) else "near_duplicate"
+            index[key_of(duplicate)].update(reason=reason, duplicate_reference=duplicate["reference"])
     return rows, [row for row in retained if row["split"].startswith("val_")], duplicates
 
 
@@ -262,7 +269,15 @@ def layout_coverage(rows):
             for reason, count in sorted(decisions.items())]
 
 
-def audit_sample(rows, seed, per_stratum):
+def audit_card(row, outcome, domain, scope=None):
+    binding = [RULESET, key_of(row), row["image_sha256"], row["label_sha256"], row["location"],
+               row["layout"], domain, row["geometry"], row["reason"]]
+    if scope is not None:
+        binding.append(scope)
+    return {**row, "stratum": outcome, "audit_domain": domain, "id": digest(binding)[:20]}
+
+
+def audit_sample(rows, seed, per_stratum, *, scope=None):
     borderline = {"ambiguous_illumination", "candidate_queue_disagreement", "verified_illumination_disagreement",
                   "mixed_style_layout", "unverified_camera_crop", "crop_clips_box", "subpixel_animal_risk"}
     strata = defaultdict(list)
@@ -290,10 +305,28 @@ def audit_sample(rows, seed, per_stratum):
             if lane:
                 queues.append(lane)
             used.add(len(selections))
-            selections.append({**row, "stratum": outcome, "audit_domain": domain,
-                               "id": digest([RULESET, key_of(row), row["image_sha256"], row["label_sha256"],
-                                             row["location"], row["layout"], domain, row["geometry"], row["reason"]])[:20]})
+            selections.append(audit_card(row, outcome, domain, scope))
     return selections
+
+
+def remediation_sample(rows, seed, size, plan):
+    scope = plan["scope"]
+    sample = {row["id"]: row for row in audit_sample(rows, digest([seed, scope]), size, scope=scope)}
+    peers = defaultdict(list)
+    for row in rows:
+        if row["reason"] is None and row["location"] in plan["affected_cameras"]:
+            peers[(row["location"], row["domain"])].append(row)
+    for candidates in peers.values():
+        ranked = sorted(candidates, key=lambda row: (not bool(row["flags"]), digest([scope, key_of(row)])))
+        first = ranked[0]
+        session = lambda row: plan["sessions"].get("/".join(key_of(row)))
+        chosen = [first]
+        if len(ranked) > 1:
+            chosen.append(next((row for row in ranked[1:] if session(row) != session(first)), ranked[1]))
+        for row in chosen:
+            card = audit_card(row, "accepted", row["domain"], scope)
+            sample[card["id"]] = {**card, "flags": [*card["flags"], "remediation_same_camera_peer"]}
+    return list(sample.values())
 
 
 def write_audit(stage, sample, pool, template):
@@ -325,7 +358,7 @@ def write_audit(stage, sample, pool, template):
     (root / "index.html").write_text(template.read_text(encoding="utf-8").replace("__AUDIT_DATA__", body), encoding="utf-8")
 
 
-def dry_run(cfg, out, approval_roots, audit_per_stratum, template, repository):
+def dry_run(cfg, out, approval_roots, audit_per_stratum, template, repository, *, remediation=None):
     if audit_per_stratum < 1:
         raise ValueError("Audit must sample at least one frame per available stratum")
     started = monotonic()
@@ -336,7 +369,8 @@ def dry_run(cfg, out, approval_roots, audit_per_stratum, template, repository):
     assets = {key_of(row): row for row in inventory}
     rules, verified, observations, approvals, ignored = approvals_snapshot(
         approval_roots, pool, assets, assigned, sources["min_verified_retention"])
-    rows, validation, duplicates = screen_inventory(pool, assets, candidates, assigned, rules, verified, observations)
+    quarantine = {key_of(row): row for row in remediation["quarantine"]} if remediation else None
+    rows, validation, duplicates = screen_inventory(pool, assets, candidates, assigned, rules, verified, observations, quarantine)
     training_counts = Counter(row["domain"] for row in rows if row["reason"] is None)
     train_cameras = {domain: sorted({r["location"] for r in rows if r["domain"] == domain and r["reason"] is None})
                      for domain in DOMAINS}
@@ -344,7 +378,8 @@ def dry_run(cfg, out, approval_roots, audit_per_stratum, template, repository):
     signed_train = Counter(row["domain"] for key, row in verified.items() if key[0].startswith("train_"))
     reviewed_overlap = Counter((r["exact_verified_domain"], r["domain"] or "abstain") for r in rows
                                if "exact_verified_domain" in r)
-    sample = audit_sample(rows, cfg["seed"], audit_per_stratum)
+    sample = (remediation_sample(rows, cfg["seed"], audit_per_stratum, remediation) if remediation
+              else audit_sample(rows, cfg["seed"], audit_per_stratum))
     report = dict(cohort=COHORT, rules=RULESET, candidate_images=len(rows),
                   candidate_queues=dict(Counter(candidates.values())), approved_camera_layout_sizes=len(rules),
                   eligible_images={domain: training_counts[domain] for domain in DOMAINS},
@@ -360,13 +395,22 @@ def dry_run(cfg, out, approval_roots, audit_per_stratum, template, repository):
                   repository=repository, audit_selection="Purposive diagnostic sample, not a population error estimate",
                   illumination_note="IR refers to an IR-like image appearance, not sensor metadata",
                   annotation_note="Box format and retention checks do not establish annotation completeness")
+    if remediation:
+        report["remediation"] = dict(scope=remediation["scope"], quarantined_frames=len(quarantine),
+                                     affected_cameras=remediation["affected_cameras"],
+                                     mandatory_peer_examples=sum("remediation_same_camera_peer" in row["flags"] for row in sample))
     fields = ("split", "filename", "location", "layout", "heuristic_domain", "domain", "reason", "duplicate_reference",
               "image_sha256", "label_sha256", "flags")
     wit_rules = {}
     for row in validation:
         group, _, original_rule = observations[key_of(row)]
         wit_rules[group[1]] = original_rule
-    with publish(out, digest([RULESET, sources, inventory, approvals, repository, audit_per_stratum])) as stage:
+    signature = [RULESET, sources, inventory, approvals, repository, audit_per_stratum]
+    if remediation:
+        signature.append(remediation)
+    with publish(out, digest(signature)) as stage:
+        if remediation:
+            write_json(stage / "remediation.json", remediation)
         write_json(stage / "source_contract.json", sources)
         write_json(stage / "source_inventory.json", inventory)
         write_json(stage / "decisions.json", rows)

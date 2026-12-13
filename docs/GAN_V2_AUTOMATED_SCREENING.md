@@ -16,6 +16,8 @@ Run on DGX from the updated repository once deployment is authorized. This step 
 
 For a completed screen with many missing crop rules, use the [camera-layout review](GAN_V2_LAYOUT_REVIEW.md). It ranks layouts, packages representative crops for a single decision per exact group, and publishes a new study using the original approvals and new geometry evidence.
 
+If a completed targeted audit blocks training, follow the [audit remediation runbook](GAN_V2_AUDIT_REMEDIATION.md) to investigate and quarantine problem frames, optionally add crop approvals, and publish a fresh cohort for independent review.
+
 ```bash
 cd /home/labuser-AI-2/parth/night-wildlife
 source .venv/bin/activate
@@ -104,7 +106,7 @@ nohup bash scripts/run_gan_screened.sh "$STUDY" "$STYLE" "$DATASET" "$AUDIT" "$W
 
 V1 epoch 40 and each V2 checkpoint use identical day frames, transforms and exact human-verified references for the selected style. The report saves FID, KID, paired/box SSIM, low-structure examples, identical-source visual grids and a human preservation template. At small sample sizes the FID estimate is especially sensitive to the sample. Record preservation and realism observations without choosing solely by FID. The report evidence exporter discovers `results/gan_auto` and labels the screened cohort and its verified reference separately. No automatic app release is created.
 
-Optional training-day translations are staged as review material only, after a matched validation publication exists for the chosen checkpoint. The CPU audit cannot authorize detector export. Use a new output name and require a named human to record `decision=accept`, `animal_preserved=yes`, `boxes_align=yes` and `annotations_complete=yes` for each included image. The exporter checks the generated image hash, source/label hashes, original geometry and translation review token. Keep rejected rows and images as evidence. For a partial export, remove pending rows from the submitted CSV and preserve the original template. Any later detector arm must still pass its own dataset preparation and leakage screening.
+Optional training-day translations are staged as review material only, after a matched validation publication exists for the chosen checkpoint. The CPU audit cannot authorize detector export. Use a new output name and require a named human to record `decision=accept`, `animal_identity_verified=yes`, `animal_preserved=yes`, `boxes_align=yes` and `annotations_complete=yes` for each included image. The exporter checks the generated image hash, source/label hashes, original geometry and translation review token. Keep rejected rows and images as evidence. For a partial export, remove pending rows from the submitted CSV and preserve the original template. Any later detector arm must still pass its own dataset preparation and leakage screening.
 
 ```bash
 EPOCH=5
