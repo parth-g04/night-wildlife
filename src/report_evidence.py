@@ -39,12 +39,12 @@ TABLES = {
     "dataset_distribution": "prepared dataset experiment seed profile split fingerprint dimension label count source",
     "prepared_synthetic": "prepared dataset experiment seed profile kind dimension label count source",
     "handoff_validation": "handoff status dataset metric value source",
-    "gan_checkpoints": ("run model cohort reference_cohort epoch style samples_per_domain seed fid kid_mean kid_std kid_subset_size "
+    "gan_checkpoints": ("run model cohort reference_cohort verification_level admission_sha256 epoch style samples_per_domain seed fid kid_mean kid_std kid_subset_size "
                         "kid_subsets small_sample_fid mean_grayscale_ssim feature_extractor weights_sha256 "
                         "input_resize feature_resize software comparison_group source_inventory "
                         "reference_inventory generated_geometry checkpoint_sha256 inference_source release_source sample_manifest source"),
     "gan_loss": "run epoch iteration segment metric value source",
-    "gan_benchmarks": ("run cohort style device epochs elapsed_seconds day_images night_images steps_per_epoch "
+    "gan_benchmarks": ("run cohort verification_level admission_sha256 style device epochs elapsed_seconds day_images night_images steps_per_epoch "
                        "completed_steps steps_per_second target_steps_per_epoch target_epochs projected_training_seconds plan_sha256 source plan_source"),
     "gan_dataset_distribution": "prepared cohort domain measure category count source",
     "gan_human_preservation": ("run model cohort validation_images reviewed pending animal_preserved boxes_aligned "
@@ -435,7 +435,11 @@ def collect_gan(evidence, results, extra):
                     raise ValueError("GAN benchmark does not match its saved training plan")
                 evidence.record(plan, source, "gan_training_plan", integrity="snapshot_only")
                 evidence.record(path, payload, "gan_training_benchmark", integrity="snapshot_only")
-                evidence.add("gan_benchmarks", run=str(path.parent), **record, source=str(path), plan_source=str(plan))
+                columns = TABLES["gan_benchmarks"].split()
+                admission = record.get("exploratory_admission", {})
+                row = {key: record[key] for key in columns if key in record}
+                evidence.add("gan_benchmarks", **{**row, "run": str(path.parent), "source": str(path), "plan_source": str(plan),
+                             "verification_level": admission.get("verification_level"), "admission_sha256": admission.get("receipt_sha256")})
             except ARTIFACT_ERRORS as exc:
                 evidence.issue(path, exc)
     logs = set()
@@ -508,6 +512,8 @@ def collect_gan_metrics(evidence, root, stage):
         if receipt["cohort"] == "automatically_screened":
             cohorts = dict(cohort="historical_v1" if model.startswith("v1_") else receipt["cohort"],
                            reference_cohort=receipt["reference_cohort"])
+            if model.startswith("v2_") and (admission := receipt.get("exploratory_admission")):
+                cohorts.update(verification_level=admission["verification_level"], admission_sha256=admission["receipt_sha256"])
     evidence.add("gan_checkpoints", run=str(root), model=model, epoch=int(epoch), style=style, **cohorts,
                  samples_per_domain=count, **{key: number(row.get(key)) for key in fields},
                  **{key: row.get(key) for key in ("small_sample_fid", "feature_extractor", "weights_sha256",

@@ -214,7 +214,17 @@ def test_screened_detector_export_requires_explicit_animal_and_box_approval(scre
         make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)
     decision["animal_identity_verified"] = "yes"
     write_csv(review, [decision], tuple(decision))
-    assert make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)["used"] == 1
+    with pytest.raises(ValueError, match="published synthetic quality receipt"):
+        make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review)
+    quality = tmp_path / "quality"
+    with publish(quality, "fixture") as stage:
+        write_json(stage / "summary.json", dict(protocol="gan_synthetic_quality_v1", human_verification_required=True,
+                   lineage=dict(scope="train_translation", verification_level="human_audited_input_cohort"),
+                   translated_directory=str(translated.parent), manifest_sha256=checksum(manifest), detector=dict(validated=True)))
+        write_json(stage / "results.json", [dict(generated_name=translated.name, generated_sha256=checksum(translated),
+                   review_token=row["review_token"], status="automatically_screened_candidate", reasons=[], human_verified=False,
+                   detector_agreement=dict(passed=True))])
+    assert make_synthetic_dataset(cfg, "auto_fixture", translated.parent, manifest, review, quality_receipt=quality)["used"] == 1
 
 
 def test_checkpoint_registry_can_resume_without_overwriting_verified_files(tmp_path):

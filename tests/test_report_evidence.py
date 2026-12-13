@@ -97,6 +97,22 @@ def test_gan_matching_uses_reference_inventory_and_omits_incomplete(tmp_path):
     assert rows["v2_ir_pilot", 1]["kid_std"] is None
 
 
+def test_exporter_labels_exploratory_benchmark_without_serializing_nested_metadata(tmp_path):
+    results = tmp_path / "results"
+    run = results / "gan_auto/study/training/bench/results/runs/v2_color_pilot"
+    (run / "data").mkdir(parents=True)
+    plan = run / "data/plan.json"
+    write_json(plan, {"seed": 42})
+    write_json(run / "benchmark.json", dict(style="color", epochs=2, plan_sha256=checksum(plan), fresh=True,
+               exploratory_admission=dict(verification_level="automatically_screened_exploratory", receipt_sha256="fixture")))
+    out = tmp_path / "evidence"
+    assert main(["--results", str(results), "--output", str(out)]) == 0
+    with (out / "gan_benchmarks.csv").open(newline="", encoding="utf-8") as stream:
+        row, = csv.DictReader(stream)
+    assert row["verification_level"] == "automatically_screened_exploratory"
+    assert row["admission_sha256"] == "fixture"
+
+
 def test_cli_reports_missing_values_scene_diagnostics_and_png_provenance(tmp_path):
     results = tmp_path / "results"
     scene = results / "scene_generation/pilot_cross_v2_anatomy_review"

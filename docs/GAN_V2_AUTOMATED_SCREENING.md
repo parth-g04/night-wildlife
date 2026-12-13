@@ -106,7 +106,7 @@ nohup bash scripts/run_gan_screened.sh "$STUDY" "$STYLE" "$DATASET" "$AUDIT" "$W
 
 V1 epoch 40 and each V2 checkpoint use identical day frames, transforms and exact human-verified references for the selected style. The report saves FID, KID, paired/box SSIM, low-structure examples, identical-source visual grids and a human preservation template. At small sample sizes the FID estimate is especially sensitive to the sample. Record preservation and realism observations without choosing solely by FID. The report evidence exporter discovers `results/gan_auto` and labels the screened cohort and its verified reference separately. No automatic app release is created.
 
-Optional training-day translations are staged as review material only, after a matched validation publication exists for the chosen checkpoint. The CPU audit cannot authorize detector export. Use a new output name and require a named human to record `decision=accept`, `animal_identity_verified=yes`, `animal_preserved=yes`, `boxes_align=yes` and `annotations_complete=yes` for each included image. The exporter checks the generated image hash, source/label hashes, original geometry and translation review token. Keep rejected rows and images as evidence. For a partial export, remove pending rows from the submitted CSV and preserve the original template. Any later detector arm must still pass its own dataset preparation and leakage screening.
+Optional training-day translations are staged as review material only, after a matched validation publication exists for the chosen checkpoint. The CPU audit cannot authorize detector export. Run the [post-training quality workflow](GAN_V2_SYNTHETIC_QC.md) and obtain a published quality receipt. Use a new output name and require a named human to record `decision=accept`, `animal_identity_verified=yes`, `animal_preserved=yes`, `boxes_align=yes` and `annotations_complete=yes` for each included image. The exporter checks the generated image hash, source/label hashes, original geometry and translation review token. Keep rejected rows and images as evidence. For a partial export, remove pending rows from the submitted CSV and preserve the original template. Any later detector arm must still pass its own dataset preparation and leakage screening.
 
 ```bash
 EPOCH=5
@@ -118,5 +118,5 @@ cp -n "$PACK/preservation_review_template.csv" "$WORK/${RUN}_e${EPOCH}_detector_
 # Complete the actual per-image human review before running the export.
 python src/make_synthetic_dataset.py configs/dgx.yaml --generator "gan_auto_${STUDY}_${RUN}_e${EPOCH}" \
   --translated-dir "$PACK/fake" --manifest "$PACK/manifest.json" \
-  --review "$WORK/${RUN}_e${EPOCH}_detector_review.csv" --partial
+  --review "$WORK/${RUN}_e${EPOCH}_detector_review.csv" --quality-receipt "$QC" --partial
 ```

@@ -5,8 +5,12 @@ import argparse
 from hashlib import file_digest
 from pathlib import Path
 import shutil
+import sys
 
 from PIL import Image
+
+if __name__ == "__main__":
+    sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 
 from common import load_config
 from gan_geometry import Geometry, images_in, read_boxes
@@ -20,7 +24,7 @@ def sha256(path):
 
 
 def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, review_path, *,
-                           partial=False):
+                           partial=False, quality_receipt=None):
     if not generator_name or not generator_name.replace("_", "").replace("-", "").isalnum():
         raise ValueError(f"Invalid generator name: {generator_name}")
     translated, manifest_path, review_path = [
@@ -49,6 +53,7 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
         mapping[generated.casefold()] = row
 
     review = {}
+    quality = None
     for row in read_csv(review_path, ("generated_name", "sha256", "decision", "reviewer")):
         name = row["generated_name"]
         if (not name or name in review or name.casefold() not in mapping
@@ -61,6 +66,14 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
                         "parent_checkpoint_sha256")
             if any(not item.get(field) for field in bindings) or any(row.get(check) != "yes" for check in checks):
                 raise ValueError(f"Screened translation needs explicit animal, box and annotation approval, including animal identity: {name}")
+            if quality_receipt is None:
+                raise ValueError("Screened translations require a published synthetic quality receipt")
+            if quality is None:
+                from gan_synthetic_qc import read_export_quality
+
+                quality = read_export_quality((cfg["_root"] / Path(quality_receipt).expanduser()).resolve(), translated, manifest_path)
+            if quality[1].get(name) != (row["sha256"], row.get("review_token")):
+                raise ValueError(f"Screened translation did not pass independent quality checks: {name}")
         if "review_token" in item:
             binding = digest({key: value for key, value in item.items() if key != "review_token"})
             if row.get("review_token") != binding or item["review_token"] != binding:
@@ -111,20 +124,26 @@ def make_synthetic_dataset(cfg, generator_name, translated_dir, manifest_path, r
         raise ValueError("No translations were approved")
     signature = digest([2, fingerprint([manifest_path, review_path, *(label for _, label, _, _ in used)]),
                         [(img.name, checksum) for img, _, _, checksum in used]])
+    if quality is not None:
+        signature = digest([signature, quality[0]])
+    provenance = []
+    for image, _, row, checksum in used:
+        proof = {**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]}
+        if row.get("cohort") == "automatically_screened":
+            proof.update(synthetic_verification="human_verified_after_automatic_qc", quality_receipt_sha256=quality[0],
+                         preservation_decisions={field: review[image.name][field] for field in (
+                             "animal_identity_verified", "animal_preserved", "annotations_complete", "boxes_align")})
+        provenance.append(proof)
     if not reusable(output, signature):
         with build_directory(output, signature) as stage:
             (stage / "images").mkdir()
             (stage / "labels").mkdir()
-            provenance = []
-            for image, label, row, checksum in used:
+            for image, label, _, _ in used:
                 shutil.copy2(image, stage / "images" / image.name)
                 shutil.copy2(label, stage / "labels" / f"{image.stem}.txt")
-                provenance.append({**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]})
             write_json(stage / "manifest.json", provenance)
     else:
-        expected = [{**row, "sha256": checksum, "reviewer": review[image.name]["reviewer"]}
-                    for image, _, row, checksum in used]
-        if read_json(output / "manifest.json") != expected:
+        if read_json(output / "manifest.json") != provenance:
             raise ValueError(f"Existing approved pool provenance has changed: {output}")
         if {image.name for image in images_in(output / "images")} != {image.name for image, *_ in used}:
             raise ValueError(f"Existing approved pool image membership has changed: {output}")
@@ -148,7 +167,8 @@ if __name__ == "__main__":
     parser.add_argument("--translated-dir", required=True)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--review", required=True)
+    parser.add_argument("--quality-receipt", help="Published Phase 2 QC directory for automatically screened GAN sources")
     parser.add_argument("--partial", action="store_true", help="Export only reviewed accept decisions")
     args = parser.parse_args()
     make_synthetic_dataset(load_config(args.config), args.generator, args.translated_dir,
-                           args.manifest, args.review, partial=args.partial)
+                           args.manifest, args.review, partial=args.partial, quality_receipt=args.quality_receipt)
