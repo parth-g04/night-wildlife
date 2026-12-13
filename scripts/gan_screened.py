@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from gan_geometry import bottom_crop
+from gan_exploratory_admission import admit, admission_evidence
 from gan_v2_cycle import NETWORKS, checkpoint_complete, infer, ranked_validation, source_rows, train
 from gan_v2_data import layouts, load_v2, pool_index, write_json
 from gan_v2_quality import evaluate
@@ -27,7 +28,8 @@ from src.submission_detectors import GPU_ADMISSION_DENIAL, submission_gpu_slot
 def repository(config):
     paths = ("scripts/gan_screened.py", "scripts/gan_screening_audit.html", "src/gan_v2_screening.py",
              "src/gan_illumination.py", "src/gan_geometry.py", "src/gan_priority_review.py", "src/gan_v2_cycle.py",
-             "src/gan_v2_data.py", "src/gan_v2_quality.py", "src/prepare_gan_v2.py", "requirements-gan-v2.txt")
+             "src/gan_v2_data.py", "src/gan_v2_quality.py", "src/prepare_gan_v2.py", "requirements-gan-v2.txt",
+             "src/gan_exploratory_admission.py", "src/gan_layout_review.py", "src/scene_generation/storage.py")
     return dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                 config=str(config), config_sha256=checksum(config), code_sha256={path: checksum(ROOT / path) for path in paths})
 
@@ -102,8 +104,9 @@ def full_estimate(bench, recipe, target_limit, target_epochs):
     config = read_json(bench / "recipe" / "run.json")
     if config["mode"] != "pilot" or measured["epochs"] != 2 or not measured["fresh"]:
         raise ValueError("Expected a fresh completed two-epoch throughput benchmark")
-    for key in ("style", "dry_run_sha256", "audit_sha256", "dataset_sha256", "v1_initialization", "implementation_sha256"):
-        if config[key] != recipe[key]:
+    for key in ("style", "dry_run_sha256", "audit_sha256", "exploratory_admission", "dataset_sha256",
+                "v1_initialization", "implementation_sha256"):
+        if config.get(key) != recipe.get(key):
             raise ValueError(f"The representative benchmark used a different {key}")
     # Bind the estimate to a complete two-epoch run, not an interrupted/reused attempt.
     run = bench / "results" / "runs" / f"v2_{recipe['style']}_pilot"
@@ -127,7 +130,9 @@ def training(cfg, args, workspace, dry, version):
         raise ValueError("Prepared dataset does not belong to this screened cohort and style")
     if args.limit > info["actual_pairs"]:
         raise ValueError(f"Requested {args.limit} pairs; prepared {info['actual_pairs']}. Choose a supported limit explicitly.")
-    audit = workspace / "audits" / safe_id(args.audit_id)
+    exploratory = getattr(args, "exploratory_admission_id", None)
+    if bool(exploratory) == bool(args.audit_id):
+        raise ValueError("Choose exactly one independent admission pathway")
     verify_sources(cfg, dry)
     base = workspace / "training" / safe_id(args.run_id)
     options = experiment_config(cfg, dataset, base / "results")
@@ -139,8 +144,15 @@ def training(cfg, args, workspace, dry, version):
         initial = {str(v1 / f"40_net_{network}.pth"): checksum(v1 / f"40_net_{network}.pth") for network in NETWORKS}
     recipe = dict(cohort=COHORT, run_id=args.run_id, style=args.style, mode=mode, epochs=list(epochs), save_every=every,
                   train_pairs=args.limit, dry_run_sha256=info["dry_run_sha256"], dataset_sha256=dataset_hash,
-                  audit_sha256=audit_clearance(dry, audit, args.style), v1_initialization=initial,
+                  v1_initialization=initial,
                   implementation_sha256=digest([version["config_sha256"], version["code_sha256"]]), seed=cfg["seed"])
+    if exploratory:
+        receipt = workspace / "exploratory_admissions" / safe_id(exploratory)
+        recipe["exploratory_admission"] = admission_evidence(workspace, dry, dataset, args.style, receipt,
+                                              info["dry_run_sha256"], dataset_hash, version, info["actual_pairs"])
+    else:
+        audit = workspace / "audits" / safe_id(args.audit_id)
+        recipe["audit_sha256"] = audit_clearance(dry, audit, args.style)
     if mode == "full":
         bench = workspace / "training" / safe_id(args.benchmark_id)
         recipe["projection"] = full_estimate(bench, recipe, args.limit, sum(epochs))
@@ -185,6 +197,8 @@ def training(cfg, args, workspace, dry, version):
         result = dict(cohort=COHORT, mode=mode, style=args.style, device="cuda:0", epochs=sum(epochs), day_images=len(selected["A"]),
                       night_images=len(selected["B"]), elapsed_seconds=elapsed, steps_per_epoch=args.limit,
                       fresh=fresh, plan_sha256=checksum(run / "data" / "plan.json"), attempt=str(attempt))
+        if exploratory:
+            result["exploratory_admission"] = recipe["exploratory_admission"]
         if mode == "pilot":
             result.update(benchmark_estimate(elapsed, args.limit, args.target_limit, args.target_epochs))
             with publish(base / "benchmark", signature) as stage:
@@ -240,6 +254,8 @@ def evaluate_checkpoint(cfg, args, workspace, dry):
         raise ValueError("The validation count or V1 checkpoint differs from the frozen training recipe")
     protocol = dict(cohort=COHORT, reference_cohort="human_verified", style=args.style, count=args.count,
                     dry_run_sha256=dry_hash, v1_sha256=v1_hash, validation_day_sha256=digest(rows))
+    if "exploratory_admission" in recipe:
+        protocol["exploratory_admission"] = recipe["exploratory_admission"]
     if not stage_ready(results / "validation-protocol", digest(protocol)):
         with publish(results / "validation-protocol", digest(protocol)) as stage:
             write_json(stage / "protocol.json", protocol)
@@ -272,6 +288,8 @@ def evaluate_checkpoint(cfg, args, workspace, dry):
 def translate_for_review(cfg, args, workspace, dry):
     base = workspace / "training" / safe_id(args.run_id)
     recipe, run, checkpoint = model_checkpoint(base, args.style, args.epoch)
+    if "exploratory_admission" in recipe:
+        raise ValueError("Exploratory GAN admission grants no synthetic detector translation or export permission")
     if recipe["dry_run_sha256"] != stage_input(dry):
         raise ValueError("Checkpoint is from a different screened dataset snapshot")
     comparison = base / "results" / "matched-validation" / str(args.epoch)
@@ -302,6 +320,11 @@ def main():
     audit = stages.add_parser("record-audit")
     audit.add_argument("--observations", required=True, type=Path)
     audit.add_argument("--audit-id", required=True)
+    exploratory = stages.add_parser("admit-exploratory", help="Publish a CPU-only, image-training admission receipt")
+    exploratory.add_argument("--style", required=True, choices=("color", "ir"))
+    exploratory.add_argument("--dataset-id", required=True)
+    exploratory.add_argument("--admission-id", required=True)
+    exploratory.add_argument("--expect-pairs", type=int, required=True)
     for stage in ("prepare", "benchmark", "train", "evaluate", "translate-review"):
         sub = stages.add_parser(stage)
         sub.add_argument("--style", required=True, choices=("color", "ir"))
@@ -310,7 +333,9 @@ def main():
         if stage != "prepare":
             sub.add_argument("--run-id", required=True)
         if stage in {"benchmark", "train"}:
-            sub.add_argument("--audit-id", required=True)
+            admission = sub.add_mutually_exclusive_group(required=True)
+            admission.add_argument("--audit-id")
+            admission.add_argument("--exploratory-admission-id")
             sub.add_argument("--v1-init", action="store_true")
         if stage != "evaluate":
             sub.add_argument("--limit", type=int, required=True)
@@ -347,6 +372,11 @@ def main():
         location = workspace / "datasets" / args.style / safe_id(args.dataset_id)
         actual = prepare_dataset(cfg, dry, args.style, args.limit, location)
         print(f"Prepared {actual} balanced {args.style} pairs at {location}", flush=True)
+    elif args.stage == "admit-exploratory":
+        location = workspace / "exploratory_admissions" / safe_id(args.admission_id)
+        dataset = workspace / "datasets" / args.style / safe_id(args.dataset_id)
+        evidence = admit(cfg, workspace, dry, dataset, args.style, location, repository(config), args.expect_pairs)
+        print(f"Admitted {evidence['actual_pairs']} balanced image pairs for exploratory GAN training at {location}", flush=True)
     elif args.stage in {"benchmark", "train"}:
         training(cfg, args, workspace, dry, repository(config))
     elif args.stage == "evaluate":

@@ -12,6 +12,7 @@ import yaml
 
 from scripts import gan_screened as cli
 from gan_audit_remediation import build_remediation, remediation_plan
+from gan_exploratory_admission import admit
 from gan_geometry import bottom_crop, read_boxes, write_boxes
 from gan_layout_review import (DECISION_FIELDS, build_review, capture_metadata, ingest_layouts, ir_diagnosis,
                                rank_layouts, representative, rescreen_inputs)
@@ -472,3 +473,70 @@ def test_audit_remediation_excludes_session_and_duplicates_and_requires_new_peer
     new_audit = tmp_path / "new_audit"
     ingest_audit(new, observations, new_audit)
     assert audit_clearance(new, new_audit, "color")
+
+
+def test_exploratory_admission_reproduces_screen_and_never_clears_detector_export(screened, tmp_path, monkeypatch):
+    cfg, assets, approval, _ = screened
+    study = tmp_path / "remediated"
+    dry = study / "cpu_screen"
+    dataset = study / "datasets/color/balanced_v1"
+    receipt = study / "exploratory_admissions/image_only_v1"
+    rejected_image, rejected_label = assets["unknown"]
+    version = dict(code_sha256={"fixture.py": digest("code")}, config_sha256=digest("config"), commit="fixture")
+    plan = dict(scope="fixture", findings=[], affected_cameras=["unknown"], sessions={}, old_screen_sha256="prior",
+                source_audit_sha256="audit", review_sha256="review", triage_sha256="triage",
+                quarantine=[dict(split="train_day", filename=rejected_image.name, image_sha256=checksum(rejected_image),
+                                 label_sha256=checksum(rejected_label), triggers=[{"id": "original"}])])
+    dry_run(cfg, dry, [approval], 2, cli.ROOT / "scripts/gan_screening_audit.html", version, remediation=plan)
+    prepare_dataset(cfg, dry, "color", 2, dataset)
+    with pytest.raises(ValueError, match="Expected exactly 3 pairs"):
+        admit(cfg, study, dry, dataset, "color", receipt, version, 3)
+    evidence = admit(cfg, study, dry, dataset, "color", receipt, version, 2)
+    assert evidence["human_audit_clearance_used"] is False and evidence["detector_export_allowed"] is False
+    assert evidence["observed_audit_publications"] == [] and evidence["quarantine_count"] == 1
+    assert evidence["dataset_sha256"] == checksum(dataset / "_complete.json")
+
+    @contextmanager
+    def fake_guard(stage, logs):
+        raise RuntimeError("GPU admission guard reached")
+        yield
+
+    monkeypatch.setattr(cli, "guarded", fake_guard)
+    args = SimpleNamespace(style="color", dataset_id="balanced_v1", limit=2, stage="benchmark", run_id="probe",
+                           v1_init=False, audit_id=None, exploratory_admission_id="image_only_v1", target_limit=2, target_epochs=50)
+    with pytest.raises(RuntimeError, match="GPU admission guard reached"):
+        cli.training(cfg, args, study, dry, version)
+    recipe = read_json(study / "training/probe/recipe/run.json")
+    assert "audit_sha256" not in recipe and recipe["exploratory_admission"]["detector_export_allowed"] is False
+    monkeypatch.setattr(cli, "model_checkpoint", lambda *args: (recipe, None, None))
+    with pytest.raises(ValueError, match="no synthetic detector translation"):
+        cli.translate_for_review(cfg, SimpleNamespace(style="color", epoch=5, run_id="probe"), study, dry)
+
+    sample = read_json(dry / "targeted_audit/sample.json")
+    card = next(row for row in sample if row["stratum"] == "accepted")
+    observed = tmp_path / "new_observations.json"
+    write_json(observed, dict(reviewer="Human reviewer", observations=[dict(id=card["id"], illumination="pass",
+               annotations="uncertain", crop="pass", notes="Unverified")]))
+    ingest_audit(dry, observed, study / "audits/partial")
+    with pytest.raises(ValueError, match="Published adverse accepted-frame observations require remediation"):
+        cli.training(cfg, args, study, dry, version)
+
+
+def test_exploratory_admission_rejects_pixel_changes_even_with_resealed_prepared_receipt(screened, tmp_path):
+    from gan_exploratory_admission import verify_membership
+    from gan_v2_data import pool_index
+
+    cfg, _, approval, _ = screened
+    dry, dataset = tmp_path / "screen", tmp_path / "dataset"
+    run_screen(cfg, dry, approval)
+    prepare_dataset(cfg, dry, "color", 2, dataset)
+    item = read_json(dataset / "manifest.json")[0]
+    picture = dataset / item["image"]
+    with Image.open(picture) as image:
+        corrupted = Image.new("RGB", image.size, "red")
+    corrupted.save(picture)
+    marker = read_json(dataset / "_complete.json")
+    marker["files"][item["image"]] = checksum(picture)
+    write_json(dataset / "_complete.json", marker)
+    with pytest.raises(ValueError, match="Prepared pixels differ"):
+        verify_membership(dataset, read_json(dry / "decisions.json"), "color", 2, pool_index(cfg))
