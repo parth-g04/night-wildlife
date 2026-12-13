@@ -51,7 +51,8 @@ class FixtureCycle(torch.nn.Module):
         self.fake_B.square().mean().backward()
 
 
-def test_disabled_model_is_identical_and_constrained_gradient_matches_direct_objective(tmp_path):
+@pytest.mark.parametrize("string_selection", [False, True], ids=["path", "string-path"])
+def test_disabled_model_is_identical_and_constrained_gradient_matches_direct_objective(tmp_path, string_selection):
     assert constrained_model(FixtureCycle, 0., 0.) is FixtureCycle
     opt = SimpleNamespace(direction="AtoB", preprocess="resize", no_flip=True, load_size=256, crop_size=256)
     sample = torch.rand(1, 3, 32, 32)
@@ -59,7 +60,7 @@ def test_disabled_model_is_identical_and_constrained_gradient_matches_direct_obj
     boxes = [[1, .5, .5, .2, .4]]
     selection = tmp_path / "selection.json"
     write_json(selection, {"A": [dict(image="day/image.png", projected_boxes=boxes)]})
-    constrained = constrained_model(FixtureCycle, .4, 2., selection)(opt)
+    constrained = constrained_model(FixtureCycle, .4, 2., str(selection) if string_selection else selection)(opt)
     assert constrained.load_state_dict(standard.state_dict(), strict=True).missing_keys == []
     assert set(constrained.state_dict()) == set(standard.state_dict())
     expected = standard.generator(sample)

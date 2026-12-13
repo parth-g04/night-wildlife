@@ -51,7 +51,7 @@ def constrained_model(upstream_type, weight, animal_weight, selection=None):
         return upstream_type
     by_filename = {}
     if animal_weight:
-        rows = read_json(selection)["A"]
+        rows = read_json(Path(selection))["A"]
         by_filename = {Path(row["image"]).name: row["projected_boxes"] for row in rows}
         if len(by_filename) != len(rows) or not all(by_filename.values()):
             raise ValueError("The staged day inventory has invalid projected boxes")
