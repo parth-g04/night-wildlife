@@ -53,7 +53,7 @@ def cycle_options(size):
             "--no_flip", "--no_dropout", "--batch_size", "1"]
 
 
-def upstream_run(cfg, script, args, logfile, seed, *, lock_fd=None):
+def upstream_run(cfg, script, args, logfile, seed, *, lock_fd=None, bootstrap=""):
     upstream = upstream_dir(cfg)
     env = os.environ.copy()
     # Use one visible GPU, including when launched from a scheduler environment.
@@ -61,7 +61,8 @@ def upstream_run(cfg, script, args, logfile, seed, *, lock_fd=None):
         env.pop(key, None)
     env["PYTHONHASHSEED"] = str(seed)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    command = [sys.executable, "-u", "-c", SEEDED_SCRIPT, str(seed), script, *map(str, args)]
+    code = SEEDED_SCRIPT.replace("runpy.run_path", f"{bootstrap}\nrunpy.run_path", 1) if bootstrap else SEEDED_SCRIPT
+    command = [sys.executable, "-u", "-c", code, str(seed), script, *map(str, args)]
     log("cyclegan_start", script=script, transcript=logfile, args=args)
     with logfile.open("a", encoding="utf-8") as stream:
         result = subprocess.run(command, cwd=upstream, env=env, stdout=stream, stderr=subprocess.STDOUT,
@@ -115,7 +116,7 @@ def checkpoint_complete(root, epoch):
     return True
 
 
-def train(cfg, style="ir", mode="pilot"):
+def train(cfg, style="ir", mode="pilot", *, launch=None):
     import fcntl
 
     options = cfg["cycle_gan"]
@@ -176,6 +177,8 @@ def train(cfg, style="ir", mode="pilot"):
                     dataset=str(dataset), style=style, mode=mode)
         if provenance := options.get("screened_provenance"):
             plan.update(cohort="automatically_screened", screened_provenance=provenance)
+        if controls := options.get("v3_controls"):
+            plan["v3_controls"] = controls
         if initial:
             plan["v1_initialization"] = {key: {"path": str(path), "sha256": sha256(path)} for key, path in initial.items()}
         signature = digest([2, plan, by_side, fingerprint(assets)])
@@ -228,7 +231,7 @@ def train(cfg, style="ir", mode="pilot"):
                 if sha256(target) != plan["v1_initialization"][key]["sha256"]:
                     raise ValueError(f"V1 initialization staging failed: {target}")
             args.extend(("--continue_train", "--epoch", "v1init", "--epoch_count", 1))
-        upstream_run(cfg, "train.py", args, run / "training.log", seed+previous, lock_fd=lock.fileno())
+        (launch or upstream_run)(cfg, "train.py", args, run / "training.log", seed+previous, lock_fd=lock.fileno())
         if not checkpoint_complete(model, total):
             raise RuntimeError(f"Final checkpoint set is missing or damaged: {model}, epoch {total}")
         log("training_complete", run=run, epoch=total, resumed_from=previous)

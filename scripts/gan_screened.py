@@ -29,7 +29,8 @@ def repository(config):
     paths = ("scripts/gan_screened.py", "scripts/gan_screening_audit.html", "src/gan_v2_screening.py",
              "src/gan_illumination.py", "src/gan_geometry.py", "src/gan_priority_review.py", "src/gan_v2_cycle.py",
              "src/gan_v2_data.py", "src/gan_v2_quality.py", "src/prepare_gan_v2.py", "requirements-gan-v2.txt",
-             "src/gan_exploratory_admission.py", "src/gan_layout_review.py", "src/scene_generation/storage.py")
+             "src/gan_exploratory_admission.py", "src/gan_layout_review.py", "src/scene_generation/storage.py",
+             "src/gan_v3_structure.py", "scripts/gan_v3_train.py")
     return dict(commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                 config=str(config), config_sha256=checksum(config), code_sha256={path: checksum(ROOT / path) for path in paths})
 
@@ -105,7 +106,7 @@ def full_estimate(bench, recipe, target_limit, target_epochs):
     if config["mode"] != "pilot" or measured["epochs"] != 2 or not measured["fresh"]:
         raise ValueError("Expected a fresh completed two-epoch throughput benchmark")
     for key in ("style", "dry_run_sha256", "audit_sha256", "exploratory_admission", "dataset_sha256",
-                "v1_initialization", "implementation_sha256"):
+                "v1_initialization", "implementation_sha256", "v3_controls"):
         if config.get(key) != recipe.get(key):
             raise ValueError(f"The representative benchmark used a different {key}")
     # Bind the estimate to a complete two-epoch run, not an interrupted/reused attempt.
@@ -117,7 +118,7 @@ def full_estimate(bench, recipe, target_limit, target_epochs):
                                  target_epochs), "benchmark_sha256": benchmark_receipt, "benchmark": str(bench)}
 
 
-def training(cfg, args, workspace, dry, version):
+def training(cfg, args, workspace, dry, version, *, controls=None, train_operation=None):
     mode = "pilot" if args.stage == "benchmark" else "full"
     epochs = (1, 1) if mode == "pilot" else tuple(args.epochs)
     every = 1 if mode == "pilot" else 5
@@ -153,6 +154,11 @@ def training(cfg, args, workspace, dry, version):
     else:
         audit = workspace / "audits" / safe_id(args.audit_id)
         recipe["audit_sha256"] = audit_clearance(dry, audit, args.style)
+    if controls is not None:
+        if not exploratory or not initial:
+            raise ValueError("V3 controls require exploratory admission and verified V1 initialization")
+        recipe["v3_controls"] = controls
+        options["cycle_gan"].update(v3_controls=controls, learning_rate=controls["learning_rate"])
     if mode == "full":
         bench = workspace / "training" / safe_id(args.benchmark_id)
         recipe["projection"] = full_estimate(bench, recipe, args.limit, sum(epochs))
@@ -182,7 +188,7 @@ def training(cfg, args, workspace, dry, version):
         fresh = not (run / "training.log").exists()
         started = monotonic()
         try:
-            train(options, args.style, mode)
+            (train_operation or train)(options, args.style, mode)
         finally:
             elapsed = monotonic()-started
             checkpoint_registry(run, sum(epochs), every)
@@ -199,6 +205,8 @@ def training(cfg, args, workspace, dry, version):
                       fresh=fresh, plan_sha256=checksum(run / "data" / "plan.json"), attempt=str(attempt))
         if exploratory:
             result["exploratory_admission"] = recipe["exploratory_admission"]
+        if controls is not None:
+            result["v3_controls"] = controls
         if mode == "pilot":
             result.update(benchmark_estimate(elapsed, args.limit, args.target_limit, args.target_epochs))
             with publish(base / "benchmark", signature) as stage:
@@ -256,6 +264,8 @@ def evaluate_checkpoint(cfg, args, workspace, dry):
                     dry_run_sha256=dry_hash, v1_sha256=v1_hash, validation_day_sha256=digest(rows))
     if "exploratory_admission" in recipe:
         protocol["exploratory_admission"] = recipe["exploratory_admission"]
+    if "v3_controls" in recipe:
+        protocol["v3_controls"] = recipe["v3_controls"]
     if not stage_ready(results / "validation-protocol", digest(protocol)):
         with publish(results / "validation-protocol", digest(protocol)) as stage:
             write_json(stage / "protocol.json", protocol)
