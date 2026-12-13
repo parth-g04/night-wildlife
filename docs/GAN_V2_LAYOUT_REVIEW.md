@@ -32,6 +32,17 @@ Read `ranked_layouts.csv` for the potential day, colour-night and IR-like counts
 
 Open the ranked CSV and the numbered witness index beside the contact sheets in `bundle/sheets/`. Each sheet shows originals, source boxes and 3%, 5%, 7% and 10% bottom crops. Use the original as the zero-crop view. The witness index labels known recording sequences and identifies capture dates used as proxies when sequence IDs are absent. Samples span sessions and illumination queues where the available metadata allows it.
 
+The existing bundle is sufficient to approve a crop when the camera information strip has a consistent boundary. A witness whose box crosses that boundary can still establish the location of the strip. Ingestion verifies witness hashes and group membership. The new screen separately rejects frames that lose any recorded box area and reruns the other eligibility checks. Choose the shallowest displayed crop that removes the strip consistently across sessions. Reject or defer the layout if the framing or strip position varies and none of the displayed options is suitable.
+
+For additional evidence, build a fresh review ID using `--focus-crop`. It keeps the per-layout review budget and shows separate `recoverable` and `crop_clips_box` sheets at the selected focus fraction. All four cuts are still visible for each witness. The recoverable examples passed the pre-crop gates and retain every recorded box under the focus crop. Final duplicate screening can still exclude them. The witness index records the category and the focus fraction, and `inventory.json` shows when a category had no examples. Use the focus fraction you need to inspect. The example below uses 5% without implying a recommendation for any layout.
+
+```bash
+REVIEW="crop_focus_$(date -u +%Y%m%dT%H%M%SZ)"
+WORK="results/gan_auto/$STUDY/layout_review/$REVIEW"
+"${LAYOUT[@]}" build --review-id "$REVIEW" --max-layouts 12 --per-layout 4 --focus-crop 0.05
+tar -czf "$WORK/layout-review.tar.gz" -C "$WORK" bundle
+```
+
 Copy `layout-decisions.template.csv`. Enter `approve` with `bottom_fraction` of `0`, `0.03`, `0.05`, `0.07` or `0.10` and the actual reviewer name and evidence. Approve zero crop only when full-frame geometry and camera overlays are suitable across the examples. Enter `reject` with a blank crop fraction, reviewer and reason for unsuitable or inconsistent framing. Leave unresolved decisions blank. A reusable layout name can occur at different cameras or sizes, so use the exact group ID from the sheet and CSV. The review approves geometry only. It issues no per-image illumination or annotation completeness decisions.
 
 ```bash
@@ -52,4 +63,16 @@ NEW_STUDY="${STUDY}_crop_$(date -u +%Y%m%dT%H%M%SZ)"
 "${LAYOUT[@]}" rescreen --review-id "$REVIEW" --approval-id "$APPROVED" \
   --new-study-id "$NEW_STUDY" --audit-per-stratum 5 2>&1 | tee "$WORK/rescreen.log"
 python -m json.tool "results/gan_auto/$NEW_STUDY/cpu_screen/summary.json"
+```
+
+Open the **new** study's offline targeted audit and record uncertainty as `uncertain`. Use `fail` when a missing or incorrect annotation is confirmed, and `not_observable` when the evidence cannot be inspected. The audit records those statuses separately and preserves the submitted observations and notes. Any of those statuses on a sampled accepted frame blocks that domain's training admission. Retain the original audit ID. If more evidence resolves an uncertainty, submit the follow-up observations under a new audit ID. Correct confirmed source issues and run a fresh screen before further review.
+
+```bash
+NEW_WORK="results/gan_auto/$NEW_STUDY"
+tar -czf "$NEW_WORK/targeted-audit.tar.gz" -C "$NEW_WORK/cpu_screen" targeted_audit
+# Save the audit page's downloaded observations in NEW_WORK first.
+AUDIT="targeted_$(date -u +%Y%m%dT%H%M%SZ)"
+python scripts/gan_screened.py --study-id "$NEW_STUDY" record-audit --audit-id "$AUDIT" \
+  --observations "$NEW_WORK/screening-observations.json"
+python -m json.tool "$NEW_WORK/audits/$AUDIT/summary.json"
 ```

@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 
 from gan_layout_review import build_review, ingest_layouts, rescreen_inputs
+from gan_v2_audit import CROP_FRACTIONS
 from gan_v2_data import load_v2
 from gan_v2_screening import dry_run
 from scripts.gan_screened import repository
@@ -30,6 +31,8 @@ def main():
     build.add_argument("--review-id", required=True)
     build.add_argument("--max-layouts", type=int, default=12)
     build.add_argument("--per-layout", type=int, default=4)
+    build.add_argument("--focus-crop", type=float, choices=CROP_FRACTIONS,
+                       help="Separate recoverable and crop-clipped witnesses at this bottom fraction")
     build.add_argument("--ir-approvals", type=Path, action="append", default=[], help="Published prior IR frame approvals to trace")
     ingest = stages.add_parser("ingest")
     ingest.add_argument("--review-id", required=True)
@@ -50,7 +53,7 @@ def main():
     review = output_path(results, *review_path, "bundle")
     if args.stage == "build":
         groups, selected = build_review(cfg, dry, review, args.max_layouts, args.per_layout,
-                                        [path.resolve() for path in args.ir_approvals])
+                                        [path.resolve() for path in args.ir_approvals], focus_crop=args.focus_crop)
         print(f"Ranked {groups} layouts and packaged {selected} for review in {review}. See ir_diagnosis.json.")
         return
     approval = output_path(results, *review_path, "decisions", safe_id(args.approval_id))

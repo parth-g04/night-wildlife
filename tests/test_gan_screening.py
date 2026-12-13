@@ -15,7 +15,7 @@ from gan_geometry import bottom_crop, read_boxes, write_boxes
 from gan_layout_review import (DECISION_FIELDS, build_review, capture_metadata, ingest_layouts, ir_diagnosis,
                                rank_layouts, representative, rescreen_inputs)
 from gan_priority_review import FRAME_FIELDS
-from gan_v2_data import DOMAINS, write_csv
+from gan_v2_data import DOMAINS, read_csv, write_csv
 from gan_v2_screening import COHORT, audit_clearance, dry_run, ingest_audit, prepare_dataset
 from make_synthetic_dataset import make_synthetic_dataset
 from src.scene_generation.storage import checksum, digest, publish, read_json, write_json
@@ -172,6 +172,15 @@ def test_audit_is_bound_to_the_cohort_and_adverse_findings_block_training(screen
     ingest_audit(dry, decisions, adverse)
     with pytest.raises(ValueError, match="pending or adverse"):
         audit_clearance(dry, adverse, "color")
+    selected[0]["annotations"] = "uncertain"
+    write_json(decisions, dict(reviewer="Fixture observer", observations=selected))
+    uncertain = tmp_path / "audit_uncertain"
+    summary = ingest_audit(dry, decisions, uncertain)
+    with pytest.raises(ValueError, match="pending or adverse"):
+        audit_clearance(dry, uncertain, "color")
+    assert any(row["measure"] == "annotations:uncertain" for row in summary["counts"])
+    assert read_json(adverse / "observations.json")["observations"][0]["annotations"] == "fail"
+    assert read_json(uncertain / "observations.json")["observations"][0]["annotations"] == "uncertain"
 
 
 def test_screened_detector_export_requires_explicit_animal_and_box_approval(screened, tmp_path):
@@ -338,6 +347,36 @@ def test_layout_ranking_discounts_hidden_mixed_and_tiny_candidates():
     assert result[0]["marginal_pairs"]["night_ir"] == 1
     assert sum(row["shortlisted"] for row in result) == 2
     assert {row["camera"]: row["blocked_by_other_rules"] for row in result if not row["shortlisted"]} == {"mixed": 2, "tiny": 1}
+
+
+def test_focused_crop_shows_both_outcomes_and_clipped_witness_does_not_block_approval(screened, tmp_path):
+    cfg, _, approval, _ = screened
+    for path_key, field in (("subset", "location"), ("camera_layouts", "layout")):
+        path = cfg["paths"][path_key]
+        name = "file_name" if path_key == "subset" else "filename"
+        rows = list(read_csv(path, (name, field)))
+        for row in rows:
+            if row[name] == "clipped.png":
+                row[field] = "unknown"
+        write_csv(path, rows, tuple(rows[0]))
+    dry, review = tmp_path / "screen", tmp_path / "focused_review"
+    run_screen(cfg, dry, approval)
+    build_review(cfg, dry, review, 12, 4, focus_crop=.05)
+    group = next(row for row in read_json(review / "inventory.json") if row["camera"] == "unknown")
+    assert {w["filename"]: w["sample_role"] for w in group["witnesses"]} == {
+        "unknown.png": "recoverable", "clipped.png": "crop_clips_box"}
+    for role in ("recoverable", "crop_clips_box"):
+        assert (review / "sheets" / f"{group['group_id']}_{role}_001.png").is_file()
+    decisions, publication = tmp_path / "layout-decisions.csv", tmp_path / "layout-decisions"
+    write_csv(decisions, [dict(group_id=group["group_id"], decision="approve", bottom_fraction="0.05",
+                               reviewer="Fixture observer", evidence="Bottom strip consistent across both witnesses")], DECISION_FIELDS)
+    assert ingest_layouts(cfg, dry, review, decisions, publication)["frame_approvals"] == 0
+    roots, lineage = rescreen_inputs(cfg, dry, review, publication)
+    final = tmp_path / "rescreened"
+    dry_run(cfg, final, roots, 3, cli.ROOT / "scripts/gan_screening_audit.html", lineage)
+    frames = {row["filename"]: row for row in read_json(final / "decisions.json")}
+    assert frames["unknown.png"]["reason"] is None
+    assert frames["clipped.png"]["reason"] == "crop_clips_box"
 
 
 def test_session_selection_and_ir_receipts(screened, tmp_path):

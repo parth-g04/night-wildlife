@@ -141,6 +141,19 @@ def representative(group, meta, limit, seed):
     return selected
 
 
+def focused_witnesses(group, meta, limit, seed, fraction):
+    def survives(row):
+        return fits(group["dimensions"], row["boxes"], fraction, RULESET["box_retention"])
+
+    recoverable = [row for row in group["candidate_rows"] if survives(row)]
+    clipped = [row for row in group["frames"] if row["boxes"] and not survives(row)]
+    safe_limit = min(len(recoverable), max((limit+1)//2, limit-len(clipped)))
+    return {
+        "recoverable": representative({**group, "frames": recoverable}, meta, safe_limit, seed),
+        "crop_clips_box": representative({**group, "frames": clipped}, meta, limit-safe_limit, seed),
+    }
+
+
 def verified_preview_source(witness, pool, assigned):
     entry = pool[key_of(witness)]
     if not entry.pool.startswith("train_") or entry.location != witness["location"]:
@@ -222,15 +235,17 @@ def ir_diagnosis(dry, report, rows, extra_approvals):
                 note="Recorded fates are from the source screen. Mixed styles are checked separately because earlier crop rejections can mask them. Threshold failures can co-occur."), all_rows
 
 
-def build_review(cfg, dry, output, limit, per_group, extra_approvals=()):
+def build_review(cfg, dry, output, limit, per_group, extra_approvals=(), *, focus_crop=None):
     if not 1 <= limit <= 30 or not 2 <= per_group <= 8:
         raise ValueError("Choose 1–30 layouts and 2–8 example frames per layout")
+    if focus_crop is not None and focus_crop not in CROP_FRACTIONS:
+        raise ValueError("Focus crop must be one of the displayed nonzero crops")
     token, report, rows = read_screen(cfg, dry)
     pool = pool_index(cfg)
     assigned, meta = layouts(cfg, pool), capture_metadata(cfg["paths"]["subset"])
     ranked = rank_layouts(rows, limit)
     diagnosis, ir_rows = ir_diagnosis(dry, report, rows, extra_approvals)
-    signature = digest([token, limit, per_group, [stage_input(path) for path in extra_approvals]])
+    signature = digest([token, limit, per_group, focus_crop, [stage_input(path) for path in extra_approvals]])
     with publish(output, signature) as stage:
         write_json(stage / "source.json", dict(cpu_screen=str(dry), sha256=token))
         write_json(stage / "ir_diagnosis.json", diagnosis)
@@ -252,15 +267,24 @@ def build_review(cfg, dry, output, limit, per_group, extra_approvals=()):
                                new_camera_domains=group["new_camera_domains"]))
             if not group["shortlisted"]:
                 continue
-            witnesses = representative(group, meta, per_group, cfg["seed"])
-            cards = []
-            for index, row in enumerate(witnesses, 1):
+            samples = ({"all": representative(group, meta, per_group, cfg["seed"])} if focus_crop is None
+                       else focused_witnesses(group, meta, per_group, cfg["seed"], focus_crop))
+            cards = defaultdict(list)
+            group_witnesses = []
+            witnesses = ((role, row) for role, examples in samples.items() for row in examples)
+            for index, (role, row) in enumerate(witnesses, 1):
                 original = verified_preview_source(row, pool, assigned)
                 sample = {field: row[field] for field in ("split", "filename", "location", "layout", "dimensions",
                           "image_sha256", "label_sha256", "session_source", "session", "capture_datetime")}
-                sample.update(group_id=identifier, example=index, previous_fate=row["reason"])
+                sample.update(group_id=identifier, example=index, previous_fate=row["reason"],
+                              sample_role=role, focus_crop=focus_crop)
                 sample_index.append(sample)
-                cells = [(f"{index}. Original", original), ("Source boxes", annotate(original, row["boxes"], True))]
+                group_witnesses.append(sample)
+                caption = f"{index}. Original"
+                if focus_crop is not None:
+                    outcome = "retains boxes" if role == "recoverable" else "clips box"
+                    caption += f" | {outcome} at {focus_crop:.0%}"
+                cells = [(caption, original), ("Source boxes", annotate(original, row["boxes"], True))]
                 for fraction in CROP_FRACTIONS:
                     geo = bottom_crop(original.size, fraction)
                     projected = [box for box, _ in map(geo.box, row["boxes"]) if box is not None]
@@ -268,15 +292,19 @@ def build_review(cfg, dry, output, limit, per_group, extra_approvals=()):
                     cells.append((f"Bottom {fraction:.0%}{risk}", annotate(geo.apply(original), projected)))
                 for _, image in cells:
                     image.thumbnail((400, 245), Image.Resampling.LANCZOS)
-                cards.append(cells)
-            sheet(stage / "sheets" / f"{identifier}.png", cards, 6, tile=(285, 205), page_size=per_group)
-            inventory.append({**summary, "witnesses": [row for row in sample_index if row["group_id"] == identifier]})
+                cards[role].append(cells)
+            for role, examples in cards.items():
+                name = identifier if role == "all" else f"{identifier}_{role}"
+                sheet(stage / "sheets" / f"{name}.png", examples, 6, tile=(285, 205), page_size=per_group)
+            inventory.append({**summary, "witnesses": group_witnesses, "focus_crop": focus_crop,
+                              "sample_counts": {role: len(examples) for role, examples in samples.items()}})
         write_json(stage / "inventory.json", inventory)
         rank_fields = ("rank", "group_id", "shortlisted", "camera", "layout", "dimensions", "crop_rejections", "blocked_by_other_rules", "potential_day", "potential_color",
                        "potential_ir", "marginal_color_pairs", "marginal_ir_pairs", "new_camera_domains")
         write_csv(stage / "ranked_layouts.csv", scores, rank_fields)
         write_csv(stage / "witnesses.csv", sample_index, ("split", "filename", "location", "layout", "dimensions", "image_sha256",
-                  "label_sha256", "session_source", "session", "capture_datetime", "group_id", "example", "previous_fate"))
+                  "label_sha256", "session_source", "session", "capture_datetime", "group_id", "example", "previous_fate",
+                  "sample_role", "focus_crop"))
         write_csv(stage / "layout-decisions.template.csv", ({"group_id": row["group_id"]} for row in inventory), DECISION_FIELDS)
     return len(ranked), len(inventory)
 
