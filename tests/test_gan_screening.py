@@ -12,6 +12,8 @@ import yaml
 
 from scripts import gan_screened as cli
 from gan_geometry import bottom_crop, read_boxes, write_boxes
+from gan_layout_review import (DECISION_FIELDS, build_review, capture_metadata, ingest_layouts, ir_diagnosis,
+                               rank_layouts, representative, rescreen_inputs)
 from gan_priority_review import FRAME_FIELDS
 from gan_v2_data import DOMAINS, write_csv
 from gan_v2_screening import COHORT, audit_clearance, dry_run, ingest_audit, prepare_dataset
@@ -280,3 +282,88 @@ def test_benchmark_and_larger_stage_bind_artifacts_and_reuse_completion(screened
     latest = study / "training/larger"
     assert read_json(latest / "recipe/run.json")["validation_count"] == 2
     assert cli.model_checkpoint(latest, "color", 5)[-1].name == "5_net_G_A.pth"
+
+
+def test_layout_review_rescreens_only_the_exact_group_and_keeps_old_approvals(screened, tmp_path):
+    cfg, _, approval, _ = screened
+    dry = tmp_path / "screen"
+    run_screen(cfg, dry, approval)
+    review = tmp_path / "layout_bundle"
+    ranked, selected = build_review(cfg, dry, review, 12, 4)
+    assert ranked == selected == 2
+    assert len(list((review / "sheets").glob("*.png"))) == 2
+    groups = {row["camera"]: row for row in read_json(review / "inventory.json")}
+    larger = groups["A"]
+    assert larger["dimensions"] == [120, 72]
+    assert larger["potential"]["0.0"]["day"] == 1
+    decisions = tmp_path / "layout-decisions.csv"
+    publication = tmp_path / "layout-decisions"
+    write_csv(decisions, [dict(group_id=larger["group_id"], decision="approve", bottom_fraction="0.06",
+                              reviewer="Fixture observer", evidence="All four displayed boundaries checked")], DECISION_FIELDS)
+    with pytest.raises(ValueError, match="displayed crop fraction"):
+        ingest_layouts(cfg, dry, review, decisions, publication)
+    write_csv(decisions, [dict(group_id=larger["group_id"], decision="approve", bottom_fraction="0",
+                              reviewer="Fixture observer", evidence="Clean full frame for this framing")], DECISION_FIELDS)
+    summary = ingest_layouts(cfg, dry, review, decisions, publication)
+    assert (summary["approved_layouts"], summary["pending_layouts"], summary["frame_approvals"]) == (1, 1, 0)
+    roots, lineage = rescreen_inputs(cfg, dry, review, publication)
+    assert roots[0] == approval
+    new = tmp_path / "new-screen"
+    dry_run(cfg, new, roots, 3, cli.ROOT / "scripts/gan_screening_audit.html", lineage)
+    old_frames = {r["filename"]: r for r in read_json(dry / "decisions.json")}
+    new_frames = {r["filename"]: r for r in read_json(new / "decisions.json")}
+    assert old_frames["bad_size.png"]["reason"] == "unverified_camera_crop"
+    assert new_frames["bad_size.png"]["reason"] is None
+    assert new_frames["bad_size.png"]["crop_evidence"]["fraction"] == 0
+    assert new_frames["a.png"]["crop_evidence"]["fraction"] == .1
+    assert new_frames["unknown.png"]["reason"] == "unverified_camera_crop"
+    assert new_frames["dup.png"]["reason"] == "near_duplicate"
+    assert new_frames["mixed_a.png"]["reason"] == "mixed_style_layout"
+    assert read_json(new / "summary.json")["validation_images"] == read_json(dry / "summary.json")["validation_images"]
+
+
+def test_layout_ranking_discounts_hidden_mixed_and_tiny_candidates():
+    def frame(name, location, day, domain, reason, box=(0, .5, .5, .2, .2)):
+        return dict(split="train_day" if day else "train_night", filename=name, location=location,
+                    layout="shared", dimensions=[100, 100], domain=domain, heuristic_domain=domain,
+                    reason=reason, boxes=[box])
+
+    gap = "unverified_camera_crop"
+    rows = [frame("ready", "known", True, "day", None), frame("expand", "new_night", False, "night_ir", gap),
+            frame("mixed_1", "mixed", False, "night_ir", gap), frame("mixed_2", "mixed", False, "night_color", gap),
+            frame("tiny", "tiny", False, "night_color", gap, (0, .5, .5, .01, .01)),
+            frame("another_day", "day", True, "day", gap)]
+    result = rank_layouts(rows, 12)
+    assert result[0]["camera"] == "new_night"
+    assert result[0]["marginal_pairs"]["night_ir"] == 1
+    assert sum(row["shortlisted"] for row in result) == 2
+    assert {row["camera"]: row["blocked_by_other_rules"] for row in result if not row["shortlisted"]} == {"mixed": 2, "tiny": 1}
+
+
+def test_session_selection_and_ir_receipts(screened, tmp_path):
+    cfg, assets, approval, _ = screened
+    dry = tmp_path / "screen"
+    run_screen(cfg, dry, approval)
+    rows = read_json(dry / "decisions.json")
+    day_rows = [r for r in rows if r["filename"] in {"a.png", "b.png", "clipped.png"}]
+    info = tmp_path / "sessions.csv"
+    captures = [dict(file_name="a.png", season="S1", sequence_id="burst", datetime="2025-02-03 09:30:00"),
+                dict(file_name="b.png", season="S1", sequence_id="burst", datetime="2025-02-03 09:31:00"),
+                dict(file_name="clipped.png", season="S1", sequence_id="", datetime="2025-02-04 09:30:00")]
+    write_csv(info, captures, tuple(captures[0]))
+    examples = representative(dict(frames=day_rows, candidate_rows=day_rows), capture_metadata(info), 2, 42)
+    assert {r["session_source"] for r in examples} == {"sequence", "capture_day_proxy"}
+    extra = tmp_path / "prior-ir"
+    with publish(extra, "fixture prior approvals") as stage:
+        fields = (*FRAME_FIELDS, "image_sha256", "label_sha256")
+        write_csv(stage / "illumination_review.csv", [dict(split="train_night", filename=f"{name}.png",
+                  domain="night_ir", reviewer="Prior human reviewer", annotations_complete="yes",
+                  image_sha256=checksum(assets[name][0]), label_sha256=checksum(assets[name][1]))
+                  for name in ("ir_a", "mixed_a")], fields)
+    report, frames = ir_diagnosis(dry, read_json(dry / "summary.json"), rows, [extra])
+    assert report["ir_queue_fates"] == {"eligible": 2, "mixed_style_layout": 1}
+    assert {r["fate"] for r in report["verified_ir_fates"] if r["binding"] == "hash_match"} == {"eligible", "mixed_style_layout"}
+    frame = next(r for r in frames if r["filename"] == "mixed_a.png")
+    assert frame["mixed_style_layout"] is True
+    assert frame["matching_signed_sources"] == [str(extra)]
+    assert frame["ir_decision_applied_or_reference"] is False

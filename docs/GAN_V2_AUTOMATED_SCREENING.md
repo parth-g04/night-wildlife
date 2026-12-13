@@ -14,7 +14,7 @@ This opt-in workflow publishes an `automatically_screened` cohort under `results
 
 Run on DGX from the updated repository once deployment is authorized. This step requires the existing candidate CSVs and processed pool. A changed inventory that fails the configured split or candidate counts needs a documented config for its actual inventory. Inspect existing approval summaries and choose the exact published **approvals directory** with its sibling `review/`. Include any additional geometry-only approval publications from the verified layout workflow as extra `--approvals` arguments. Geometry-only approvals leave frame decisions blank.
 
-Use `cpu_screen/layout_coverage.csv` to prioritize layouts that could recover the most candidates after a targeted geometry review. Generate a new study after adding a layout decision. The published rejection table from the prior study remains part of the evidence.
+For a completed screen with many missing crop rules, use the [camera-layout review](GAN_V2_LAYOUT_REVIEW.md). It ranks layouts, packages representative crops for a single decision per exact group, and publishes a new study using the original approvals and new geometry evidence.
 
 ```bash
 cd /home/labuser-AI-2/parth/night-wildlife
